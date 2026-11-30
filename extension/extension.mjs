@@ -27,7 +27,8 @@ const runtime = createExtensionRuntime({
     (await import("./logging/rolling-file-log.mjs")).createRollingFileLog(options),
   createRelayLog: async (options) =>
     (await import("./logging/relay-log.mjs")).createRelayLog(options),
-  aliasFor: async (id) => (await import("./identity/local-alias.mjs")).aliasFor(id),
+  createRegisteredNamePublisher: async (options) =>
+    (await import("./storage/registered-name.mjs")).createRegisteredNamePublisher(options),
   env: process.env,
 });
 
