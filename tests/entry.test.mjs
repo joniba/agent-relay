@@ -809,6 +809,35 @@ test("shutdown during createConfig aborts before joinSession and stops transport
   assert.equal(runtime.state().ready, false);
 });
 
+test("shutdown bounds stalled deregister and still stops transport and closes credentials", async () => {
+  let stopped = 0;
+  let closed = 0;
+  const h = harness({
+    config: {
+      tools: [], briefings: [], plugins: [], interceptors: [], remote: true,
+      credentials: { get: async () => null, close: async () => { closed++; } },
+      transport: { deregister: () => new Promise(() => {}), stop: async () => { stopped++; } },
+    },
+    deps: {
+      deregisterTimeoutMs: 20,
+      startRelaySession: async ({ config }) => ({
+        self: h.self,
+        transport: config.transport,
+        relay: {
+          listAgents: async () => [],
+          sendMessage: async () => ({ ok: true, id: "m1" }),
+          stop: async () => config.transport.stop(),
+        },
+      }),
+    },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  await runtime.shutdown();
+  assert.equal(stopped, 1);
+  assert.equal(closed, 1);
+});
+
 // -- activation ---------------------------------------------------------------
 
 test("plugins are activated after registration, in load order, before ready", async () => {

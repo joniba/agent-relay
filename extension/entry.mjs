@@ -93,6 +93,7 @@ function guardPluginTools(plugins, failures, relayUnusable) {
  * @param {(opts: object) => Function|Promise<Function>} deps.createRelayLog
  * @param {(opts: object) => { publish: Function, close: Function }|Promise<{ publish: Function, close: Function }>} deps.createRegisteredNamePublisher
  * @param {NodeJS.ProcessEnv} [deps.env]
+ * @param {number} [deps.deregisterTimeoutMs]  Max ms teardown waits for best-effort deregister (default 5000).
  * @returns {{ start: () => Promise<void>, shutdown: () => Promise<void>, state: () => object }}
  */
 export function createExtensionRuntime({
@@ -104,6 +105,7 @@ export function createExtensionRuntime({
   createRelayLog,
   createRegisteredNamePublisher,
   env = process.env,
+  deregisterTimeoutMs = 5_000,
 }) {
   let relay = null;
   let self = null;
@@ -284,12 +286,33 @@ export function createExtensionRuntime({
     }
   }
 
+  async function awaitWithTimeout(promise, timeoutMs) {
+    const p = Promise.resolve(promise);
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return p;
+    let timer;
+    try {
+      await Promise.race([
+        p,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      p.catch(() => {});
+    }
+  }
+
   async function runTeardown() {
     clearRegisteredName();
     try {
       if (transport && self && !deregisteredSelf) {
         deregisteredSelf = true;
-        await transport.deregister(self);
+        await awaitWithTimeout(
+          Promise.resolve().then(() => transport.deregister(self)),
+          deregisterTimeoutMs,
+        );
       }
     } catch {
       /* best-effort */

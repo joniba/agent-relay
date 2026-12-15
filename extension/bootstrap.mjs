@@ -84,7 +84,7 @@ export async function startRelaySession({
     if (isStopped()) return;
     if (!identity || typeof identity.name !== "string" || !identity.name) return;
     if (identity.id !== self.id) return;
-    self.name = identity.name;
+    if (self.name !== identity.name) self.name = identity.name;
     notifiedInitial = true;
     try {
       onRegistered?.(self);
@@ -99,36 +99,39 @@ export async function startRelaySession({
     }
   };
 
+  let registered = false;
+  let relay = null;
   try {
     await config.transport.init({
       self, credentials: config.credentials, onRegistered: notifyRegistered,
     });
     abortIfStopped();
     await config.transport.register(self);
-    if (isStopped()) {
-      await Promise.resolve().then(() => config.transport.deregister?.(self)).catch(() => {});
-      throw new Error("agent-relay stopped during startup");
-    }
+    registered = true;
+    abortIfStopped();
     if (!notifiedInitial) notifyRegistered(self);
+
+    // The Sink is the runtime-specific seam: this Copilot entry wakes via
+    // session.send(); an ACP entry would build an ACP sink here instead. The tee'd
+    // `log` is injected so the core's send/recv/poison lines reach the rolling file;
+    // when omitted, the sink falls back to `session.log`.
+    const sink = createCopilotSink(session, log);
+    relay = createRelay({
+      sink,
+      self,
+      transport: config.transport,
+      interceptors: config.interceptors ?? [],
+    });
+    relay.start();
   } catch (err) {
-    // init() succeeded but register() failed (or init() itself failed) - release
-    // the (possibly half-opened) transport so it can't leak, then propagate.
-    await config.transport.stop().catch(() => {});
+    if (registered) {
+      await Promise.resolve().then(() => config.transport.deregister?.(self)).catch(() => {});
+    }
+    // Release the (possibly half-opened) transport so it can't leak, then propagate.
+    await Promise.resolve().then(() => (relay ? relay.stop() : config.transport.stop())).catch(() => {});
     throw err;
   }
 
-  // The Sink is the runtime-specific seam: this Copilot entry wakes via
-  // session.send(); an ACP entry would build an ACP sink here instead. The tee'd
-  // `log` is injected so the core's send/recv/poison lines reach the rolling file;
-  // when omitted, the sink falls back to `session.log`.
-  const sink = createCopilotSink(session, log);
-  const relay = createRelay({
-    sink,
-    self,
-    transport: config.transport,
-    interceptors: config.interceptors ?? [],
-  });
-  relay.start();
   return { relay, self, transport: config.transport };
 }
 
