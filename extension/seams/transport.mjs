@@ -13,7 +13,9 @@
  * @typedef {object} Transport
  *
  * @property {(ctx: TransportContext) => Promise<void>} init
- *   One-time setup (open store, connect, etc.). Called once before any other method.
+ *   One-time setup (open store, connect, etc.). Called once before other
+ *   operational methods, though `stop()` may be called earlier or concurrently
+ *   to cancel startup.
  *
  * @property {(self: AgentIdentity) => Promise<void>} register
  *   Make this session discoverable to peers under its identity. If
@@ -93,11 +95,13 @@
  *   poison, so a rejected handler here means a genuine transient wake failure.
  *
  * @property {() => Promise<void>} stop
- *   Terminal: stop receiving and release resources (timers, connections, DB
- *   handles). MUST be idempotent and MUST quiesce any in-flight delivery before
- *   releasing resources. This is distinct from {@link Transport.deregister}:
- *   callers SHOULD `deregister` (to promptly remove presence) and THEN `stop`;
- *   a transport MAY also let presence lapse via staleness if only `stop` is called.
+ *   Terminal: stop receiving, cancel any in-flight startup/initialization, and
+ *   release resources (timers, connections, DB handles). MUST be idempotent,
+ *   safe to call before `init()` or concurrently with `init()`/`register()`, and
+ *   MUST quiesce any in-flight delivery before releasing resources. This is
+ *   distinct from {@link Transport.deregister}: callers SHOULD `deregister` (to
+ *   promptly remove presence) and THEN `stop`; a transport MAY also let presence
+ *   lapse via staleness if only `stop` is called.
  */
 
 /**

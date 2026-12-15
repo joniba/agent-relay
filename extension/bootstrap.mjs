@@ -79,17 +79,15 @@ export async function startRelaySession({
   abortIfStopped();
   const self = await config.identity.resolve(session);
   abortIfStopped();
+  let notifiedInitial = false;
   const notifyRegistered = (identity) => {
-    if (
-      identity &&
-      typeof identity.name === "string" &&
-      identity.name &&
-      (!identity.id || identity.id === self.id)
-    ) {
-      self.name = identity.name;
-    }
+    if (isStopped()) return;
+    if (!identity || typeof identity.name !== "string" || !identity.name) return;
+    if (identity.id && identity.id !== self.id) return;
+    self.name = identity.name;
+    notifiedInitial = true;
     try {
-      onRegistered?.(identity);
+      onRegistered?.(self);
     } catch (err) {
       try {
         log?.(`agent-relay: registration notification failed: ${(err && err.message) || String(err)}`, {
@@ -111,6 +109,7 @@ export async function startRelaySession({
       await Promise.resolve().then(() => config.transport.deregister?.(self)).catch(() => {});
       throw new Error("agent-relay stopped during startup");
     }
+    if (!notifiedInitial) notifyRegistered(self);
   } catch (err) {
     // init() succeeded but register() failed (or init() itself failed) - release
     // the (possibly half-opened) transport so it can't leak, then propagate.

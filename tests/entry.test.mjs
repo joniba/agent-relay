@@ -709,6 +709,10 @@ test("shutdown clears ready and stops startup during identity resolution without
   assert.deepEqual(calls, ["stop"]);
   assert.equal(runtime.state().ready, false);
   assert.ok(h.lines.every(({ msg }) => !msg.includes("connected to")));
+  assert.ok(h.lines.every(({ msg }) => !msg.includes("failed to start")));
+  const afterStop = await h.joined[0].tools.find((t) => t.name === "list_relay_agents").handler({});
+  assert.equal(afterStop.resultType, "failure");
+  assert.match(afterStop.textResultForLlm, /shut down/i);
 });
 
 test("deferred createRelayLog failure records bootError so tools report startup failure", async () => {

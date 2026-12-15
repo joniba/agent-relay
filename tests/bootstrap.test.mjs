@@ -132,9 +132,11 @@ test("registration notifications cross the transport seam and cannot break regis
     },
     log: (message) => logs.push(message),
   });
-  t.calls.ctx.onRegistered(registered.self);
+  assert.deepEqual(seen, ["gull"], "initial registration notifies once even if transport omits ctx.onRegistered");
   assert.doesNotThrow(() => t.calls.ctx.onRegistered({ ...registered.self, name: "changed" }));
-  assert.deepEqual(seen, ["gull", "changed"]);
+  t.calls.ctx.onRegistered({ id: "other-session", name: "wrong-peer" });
+  assert.deepEqual(seen, ["gull", "changed"], "mismatched session id is ignored");
+  assert.equal(registered.self.name, "changed");
   assert.match(logs[0], /registration notification failed: display unavailable/);
   assert.equal(t.stopped, false);
 });
@@ -246,7 +248,7 @@ test("onRegistered with a cloned identity synchronizes self.name for relay and l
   });
   t.calls.ctx.onRegistered({ ...started.self, name: "liam" });
   assert.equal(started.self.name, "liam");
-  assert.deepEqual(seen, ["liam"]);
+  assert.deepEqual(seen, ["gull", "liam"]);
 });
 
 test("activatePlugins stops before invoking remaining plugins when isStopped turns true", async () => {

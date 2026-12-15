@@ -108,12 +108,14 @@ export function createExtensionRuntime({
   let relay = null;
   let self = null;
   let transport = null;
+  let credentials = null;
   let session = null;
   let ready = false; // true only after a fully successful bootstrap (relay started)
   let bootError = null; // set if plugin loading or bootstrap failed (terminal, not transient)
   let stopRequested = false;
   let pendingShutdown = null;
   let deregisteredSelf = false;
+  let closedCredentials = false;
   let stoppedTarget = null;
   let loadedPlugins = [];
   let namePublisher = null;
@@ -121,7 +123,13 @@ export function createExtensionRuntime({
   /** plugin record -> activation failure message. Read by guarded tool handlers. */
   const pluginFailures = new Map();
 
-  const errorMessage = (err) => (err && err.message) || String(err);
+  const errorMessage = (err) => {
+    if (err instanceof AggregateError) {
+      const causes = err.errors.map(errorMessage).join("; ");
+      return causes ? `${err.message}: ${causes}` : err.message;
+    }
+    return (err && err.message) || String(err);
+  };
 
   /**
    * Briefing text from plugins that are actually usable.
@@ -139,11 +147,11 @@ export function createExtensionRuntime({
 
   /** Result returned by tools before the relay is usable (booting, boot-failed, or stopped). */
   function notReadyResult() {
-    if (bootError) {
-      return { textResultForLlm: `agent-relay failed to start: ${bootError}`, resultType: "failure" };
-    }
     if (stopRequested) {
       return { textResultForLlm: "agent-relay has shut down.", resultType: "failure" };
+    }
+    if (bootError) {
+      return { textResultForLlm: `agent-relay failed to start: ${bootError}`, resultType: "failure" };
     }
     return {
       // Says how long, because "in a moment" invites an immediate retry that fails
@@ -292,6 +300,14 @@ export function createExtensionRuntime({
     } catch {
       /* best-effort */
     }
+    try {
+      if (credentials && !closedCredentials) {
+        closedCredentials = true;
+        await credentials.close?.();
+      }
+    } catch {
+      /* best-effort */
+    }
   }
 
   /** Deregister presence then stop the transport. Coalesced and idempotent. */
@@ -342,6 +358,7 @@ export function createExtensionRuntime({
     }
 
     transport = config?.transport ?? null;
+    credentials = config?.credentials ?? null;
     if (stopRequested) {
       await shutdown();
       return;
@@ -452,7 +469,7 @@ export function createExtensionRuntime({
       self = started.self;
       transport = started.transport;
       if (stopRequested) return;
-      // Also supports transports predating registration notifications.
+      // Fallback for mocked/legacy startRelaySession wrappers that did not invoke onRegistered.
       publishRegisteredName(self);
       // File-only registration detail (id/name) for the log; the human-facing
       // confirmation is the single terminal line below.
@@ -485,14 +502,16 @@ export function createExtensionRuntime({
       // Any boot failure (a transport that couldn't come up) marks the relay INACTIVE
       // for this session - no silent fallback to a different mesh.
       ready = false;
-      clearRegisteredName();
       bootError = errorMessage(err);
-      const failureLine = `agent-relay failed to start: ${bootError}`;
-      if (relayLogReady) {
-        relayLog(failureLine, { level: "error" });
-      } else {
-        try { fileLog(failureLine, { level: "error" }); } catch { /* best-effort */ }
-        try { Promise.resolve(session.log?.(failureLine, { level: "error" })).catch(() => {}); } catch { /* best-effort */ }
+      await runTeardown();
+      if (!stopRequested) {
+        const failureLine = `agent-relay failed to start: ${bootError}`;
+        if (relayLogReady) {
+          relayLog(failureLine, { level: "error" });
+        } else {
+          try { fileLog(failureLine, { level: "error" }); } catch { /* best-effort */ }
+          try { Promise.resolve(session.log?.(failureLine, { level: "error" })).catch(() => {}); } catch { /* best-effort */ }
+        }
       }
     } finally {
       // If a teardown was requested while we were booting, honor it now — including
