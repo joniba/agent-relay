@@ -838,6 +838,33 @@ test("shutdown bounds stalled deregister and still stops transport and closes cr
   assert.equal(closed, 1);
 });
 
+test("shutdown bounds stalled credentials.close() instead of hanging teardown", async () => {
+  let closed = 0;
+  const h = harness({
+    config: {
+      tools: [], briefings: [], plugins: [], interceptors: [], remote: true,
+      credentials: { get: async () => null, close: () => { closed++; return new Promise(() => {}); } },
+      transport: { deregister: async () => {}, stop: async () => {} },
+    },
+    deps: {
+      deregisterTimeoutMs: 20,
+      startRelaySession: async ({ config }) => ({
+        self: h.self,
+        transport: config.transport,
+        relay: {
+          listAgents: async () => [],
+          sendMessage: async () => ({ ok: true, id: "m1" }),
+          stop: async () => config.transport.stop(),
+        },
+      }),
+    },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  await runtime.shutdown();
+  assert.equal(closed, 1);
+});
+
 // -- activation ---------------------------------------------------------------
 
 test("plugins are activated after registration, in load order, before ready", async () => {

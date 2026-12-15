@@ -312,7 +312,10 @@ export function createExtensionRuntime({
     try {
       if (credentials && !closedCredentials) {
         closedCredentials = true;
-        await credentials.close?.();
+        await awaitWithTimeout(
+          Promise.resolve().then(() => credentials.close?.()),
+          deregisterTimeoutMs,
+        );
       }
     } catch {
       /* best-effort */
