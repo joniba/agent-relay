@@ -301,3 +301,19 @@ test("error during startReceiving after register deregisters and stops transport
   assert.equal(deregistered, 1);
   assert.equal(t.calls.stopped, 1);
 });
+
+test("stalled deregister during post-register failure respects deregisterTimeoutMs and still stops transport", async () => {
+  const t = fakeTransport();
+  t.deregister = () => new Promise(() => {});
+  t.startReceiving = () => { throw new Error("receiver boom"); };
+  await assert.rejects(
+    () => startRelaySession({
+      session: fakeSession(),
+      config: configFor(t),
+      log() {},
+      deregisterTimeoutMs: 20,
+    }),
+    /receiver boom/,
+  );
+  assert.equal(t.calls.stopped, 1);
+});

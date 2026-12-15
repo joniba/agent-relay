@@ -22,6 +22,7 @@
 // the same fail-loud-but-visible contract the entry had before the reorder.
 
 import { formatRoster } from "./roster.mjs";
+import { awaitWithTimeout } from "./await-with-timeout.mjs";
 import { join } from "node:path";
 
 /**
@@ -286,24 +287,6 @@ export function createExtensionRuntime({
     }
   }
 
-  async function awaitWithTimeout(promise, timeoutMs) {
-    const p = Promise.resolve(promise);
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return p;
-    let timer;
-    try {
-      await Promise.race([
-        p,
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, timeoutMs);
-          timer.unref?.();
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-      p.catch(() => {});
-    }
-  }
-
   async function runTeardown() {
     clearRegisteredName();
     try {
@@ -498,6 +481,7 @@ export function createExtensionRuntime({
           publishRegisteredName(identity);
         },
         isStopped: () => stopRequested,
+        deregisterTimeoutMs,
       });
       relay = started.relay;
       self = started.self;

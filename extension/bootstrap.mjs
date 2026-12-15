@@ -24,6 +24,7 @@
 
 import { createRelay } from "./core/relay.mjs";
 import { createCopilotSink } from "./sinks/copilot.mjs";
+import { awaitWithTimeout } from "./await-with-timeout.mjs";
 
 /**
  * Ceiling on a single plugin's `activate`. Generous — the transport is already
@@ -71,6 +72,7 @@ export async function startRelaySession({
   log,
   onRegistered,
   isStopped = () => false,
+  deregisterTimeoutMs = 5_000,
 }) {
   const abortIfStopped = () => {
     if (isStopped()) throw new Error("agent-relay stopped during startup");
@@ -125,7 +127,10 @@ export async function startRelaySession({
     relay.start();
   } catch (err) {
     if (registered) {
-      await Promise.resolve().then(() => config.transport.deregister?.(self)).catch(() => {});
+      await awaitWithTimeout(
+        Promise.resolve().then(() => config.transport.deregister?.(self)),
+        deregisterTimeoutMs,
+      ).catch(() => {});
     }
     // Release the (possibly half-opened) transport so it can't leak, then propagate.
     await Promise.resolve().then(() => (relay ? relay.stop() : config.transport.stop())).catch(() => {});
