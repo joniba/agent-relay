@@ -755,6 +755,38 @@ test("runtime transport failures in core tools return structured failure results
   assert.match(sendRes.textResultForLlm, /Could not send message: socket closed/);
   await runtime.shutdown();
   assert.equal(runtime.state().ready, false);
+  const afterStop = await h.joined[0].tools.find((t) => t.name === "list_relay_agents").handler({});
+  assert.equal(afterStop.resultType, "failure");
+  assert.match(afterStop.textResultForLlm, /shut down/i);
+});
+
+test("shutdown during createConfig aborts before joinSession and stops transport", async () => {
+  const loading = Promise.withResolvers();
+  const loaded = Promise.withResolvers();
+  let stopped = 0;
+  const h = harness({
+    deps: {
+      createConfig: async () => {
+        h.order.push("createConfig");
+        loading.resolve();
+        await loaded.promise;
+        return {
+          tools: [], briefings: [], plugins: [], interceptors: [], remote: false,
+          transport: { stop: async () => { stopped++; } },
+        };
+      },
+    },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  const boot = runtime.start();
+  await loading.promise;
+  await runtime.shutdown();
+  loaded.resolve();
+  await boot;
+  assert.deepEqual(h.order, ["createConfig"]);
+  assert.equal(h.joined.length, 0);
+  assert.equal(stopped, 1);
+  assert.equal(runtime.state().ready, false);
 });
 
 // -- activation ---------------------------------------------------------------

@@ -111,7 +111,8 @@ export function createExtensionRuntime({
   let session = null;
   let ready = false; // true only after a fully successful bootstrap (relay started)
   let bootError = null; // set if plugin loading or bootstrap failed (terminal, not transient)
-  let cleanedUp = false;
+  let stopRequested = false;
+  let pendingShutdown = null;
   let deregisteredSelf = false;
   let stoppedTarget = null;
   let loadedPlugins = [];
@@ -119,6 +120,8 @@ export function createExtensionRuntime({
   let relayLog = () => {};
   /** plugin record -> activation failure message. Read by guarded tool handlers. */
   const pluginFailures = new Map();
+
+  const errorMessage = (err) => (err && err.message) || String(err);
 
   /**
    * Briefing text from plugins that are actually usable.
@@ -134,20 +137,24 @@ export function createExtensionRuntime({
       .map((p) => p.briefing);
   }
 
-  /** Result returned by tools before the relay is usable (booting OR boot-failed). */
+  /** Result returned by tools before the relay is usable (booting, boot-failed, or stopped). */
   function notReadyResult() {
-    return bootError
-      ? { textResultForLlm: `agent-relay failed to start: ${bootError}`, resultType: "failure" }
-      : {
-          // Says how long, because "in a moment" invites an immediate retry that fails
-          // the same way. Bringing a cross-machine transport up means minting a token,
-          // opening TLS, migrating and registering — tens of seconds, not an instant.
-          textResultForLlm:
-            "agent-relay is still connecting. Remote authorization can take more than " +
-            "a minute. Wait for the connection confirmation before retrying; if it " +
-            "does not arrive, check the diagnostic log.",
-          resultType: "failure",
-        };
+    if (bootError) {
+      return { textResultForLlm: `agent-relay failed to start: ${bootError}`, resultType: "failure" };
+    }
+    if (stopRequested) {
+      return { textResultForLlm: "agent-relay has shut down.", resultType: "failure" };
+    }
+    return {
+      // Says how long, because "in a moment" invites an immediate retry that fails
+      // the same way. Bringing a cross-machine transport up means minting a token,
+      // opening TLS, migrating and registering — tens of seconds, not an instant.
+      textResultForLlm:
+        "agent-relay is still connecting. Remote authorization can take more than " +
+        "a minute. Wait for the connection confirmation before retrying; if it " +
+        "does not arrive, check the diagnostic log.",
+      resultType: "failure",
+    };
   }
 
   const coreTools = [
@@ -186,7 +193,7 @@ export function createExtensionRuntime({
             : { textResultForLlm: `Could not send message: ${res.error}`, resultType: "failure" };
         } catch (err) {
           return {
-            textResultForLlm: `Could not send message: ${(err && err.message) || String(err)}`,
+            textResultForLlm: `Could not send message: ${errorMessage(err)}`,
             resultType: "failure",
           };
         }
@@ -213,7 +220,7 @@ export function createExtensionRuntime({
           };
         } catch (err) {
           return {
-            textResultForLlm: `Could not list agent-relay sessions: ${(err && err.message) || String(err)}`,
+            textResultForLlm: `Could not list agent-relay sessions: ${errorMessage(err)}`,
             resultType: "failure",
           };
         }
@@ -249,28 +256,24 @@ export function createExtensionRuntime({
     try {
       publisher?.close();
     } catch (err) {
-      relayLog(`agent-relay: could not clear registered statusline name: ${err.message}`, {
+      relayLog(`agent-relay: could not clear registered statusline name: ${errorMessage(err)}`, {
         level: "warning",
       });
     }
   }
 
   function publishRegisteredName(identity) {
-    if (cleanedUp) return;
+    if (stopRequested) return;
     try {
       namePublisher?.publish(identity.name);
     } catch (err) {
-      relayLog(`agent-relay: could not publish registered statusline name: ${err.message}`, {
+      relayLog(`agent-relay: could not publish registered statusline name: ${errorMessage(err)}`, {
         level: "warning",
       });
     }
   }
 
-  /** Deregister presence then stop the transport. Idempotent. */
-  async function shutdown() {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    ready = false;
+  async function runTeardown() {
     clearRegisteredName();
     try {
       if (transport && self && !deregisteredSelf) {
@@ -291,7 +294,16 @@ export function createExtensionRuntime({
     }
   }
 
+  /** Deregister presence then stop the transport. Coalesced and idempotent. */
+  async function shutdown() {
+    stopRequested = true;
+    ready = false;
+    pendingShutdown = (pendingShutdown ?? Promise.resolve()).then(runTeardown);
+    return pendingShutdown;
+  }
+
   async function start() {
+    if (stopRequested) return;
     // Resolve the canonical data dir first (pure but can throw on an odd HOME).
     // Needed by plugins, and it does not depend on the session.
     let dataDir = null;
@@ -326,7 +338,13 @@ export function createExtensionRuntime({
       // A bad plugin is terminal for the relay but NOT for the join: we still
       // register core's tools below so the failure is reportable through them.
       // `err` is not necessarily an Error — a plugin factory may throw anything.
-      bootError = (err && err.message) || String(err);
+      bootError = errorMessage(err);
+    }
+
+    transport = config?.transport ?? null;
+    if (stopRequested) {
+      await shutdown();
+      return;
     }
 
     loadedPlugins = config?.plugins ?? [];
@@ -335,7 +353,16 @@ export function createExtensionRuntime({
       ...guardPluginTools(loadedPlugins, pluginFailures, () => (ready ? null : notReadyResult())),
     ];
 
-    session = await joinSession({ tools, hooks });
+    try {
+      session = await joinSession({ tools, hooks });
+    } catch (err) {
+      await shutdown();
+      throw err;
+    }
+    if (stopRequested) {
+      await shutdown();
+      return;
+    }
 
     // Until registration completes only the session id is known. Afterwards the
     // log uses the same authoritative name as the briefing and statusline.
@@ -345,7 +372,6 @@ export function createExtensionRuntime({
     let booting = true;
     let fileLog = () => {};
     let relayLogReady = false;
-    transport = config?.transport ?? null;
 
     try {
       // A rolling on-disk log in the canonical data dir, so diagnostics survive after the
@@ -358,6 +384,7 @@ export function createExtensionRuntime({
           /* logger construction failed → degrade to timeline-only logging */
         }
       }
+      if (stopRequested) return;
 
       // Diagnostics are durable in the rolling FILE log; only a curated few also surface in
       // the live terminal (the "connected" line, startup connect warnings, and errors) so
@@ -369,6 +396,7 @@ export function createExtensionRuntime({
         isBooting: () => booting,
       });
       relayLogReady = true;
+      if (stopRequested) return;
 
       // One boot line establishes the per-session context every later line is read against:
       // where this session's data + logs live. Without it, a shared log can't be correlated
@@ -381,24 +409,29 @@ export function createExtensionRuntime({
       for (const [message, opts] of buffered.splice(0)) relayLog(message, opts);
       logSink = relayLog;
 
-      if (dataDir && !cleanedUp) {
+      if (dataDir && !stopRequested) {
         try {
-          namePublisher = await createRegisteredNamePublisher({ dir: dataDir, sessionId });
+          namePublisher = await createRegisteredNamePublisher({
+            dir: dataDir,
+            sessionId,
+            isStopped: () => stopRequested,
+          });
         } catch (err) {
-          relayLog(`agent-relay: could not initialize registered statusline name: ${err.message}`, {
+          relayLog(`agent-relay: could not initialize registered statusline name: ${errorMessage(err)}`, {
             level: "warning",
           });
         }
       }
+      if (stopRequested) return;
 
       // Guard on the actual invariant. `bootError` is a message, and a plugin can
       // throw something without one — testing it instead of `config` would let boot
       // continue and replace the plugin's error with a null dereference.
       if (!config) {
+        clearRegisteredName();
         relayLog(`agent-relay failed to start: ${bootError}`, { level: "error" });
         return;
       }
-      if (cleanedUp) return;
 
       // Mark the attempt BEFORE making it. Bringing a remote transport up costs real
       // time — around 20s against Azure Postgres, since it mints an Entra token,
@@ -413,12 +446,12 @@ export function createExtensionRuntime({
         config,
         log: relayLog,
         onRegistered: publishRegisteredName,
-        isStopped: () => cleanedUp,
+        isStopped: () => stopRequested,
       });
       relay = started.relay;
       self = started.self;
       transport = started.transport;
-      if (cleanedUp) return;
+      if (stopRequested) return;
       // Also supports transports predating registration notifications.
       publishRegisteredName(self);
       // File-only registration detail (id/name) for the log; the human-facing
@@ -428,15 +461,16 @@ export function createExtensionRuntime({
       // the session is announced as ready. A plugin that throws is contained: its own
       // tools report the failure, everything else carries on.
       const { activatePlugins } = await import("./bootstrap.mjs");
-      if (cleanedUp) return;
+      if (stopRequested) return;
       await activatePlugins({
         plugins: config.plugins ?? [],
         relay: pluginRelayFacade(relay),
         self,
         failures: pluginFailures,
         log: relayLog,
+        isStopped: () => stopRequested,
       });
-      if (cleanedUp) return;
+      if (stopRequested) return;
       // The ONE line the user sees in the terminal on a successful join (🌐 = the
       // agent-mesh heritage icon). `config.remote` is true when a plugin supplied the
       // transport, false on the local default.
@@ -452,7 +486,7 @@ export function createExtensionRuntime({
       // for this session - no silent fallback to a different mesh.
       ready = false;
       clearRegisteredName();
-      bootError = (err && err.message) || String(err);
+      bootError = errorMessage(err);
       const failureLine = `agent-relay failed to start: ${bootError}`;
       if (relayLogReady) {
         relayLog(failureLine, { level: "error" });
@@ -463,8 +497,7 @@ export function createExtensionRuntime({
     } finally {
       // If a teardown was requested while we were booting, honor it now — including
       // when boot failed, since a transport may have half-opened before throwing.
-      if (cleanedUp) {
-        cleanedUp = false;
+      if (stopRequested) {
         await shutdown();
       }
       // Startup window closed: from here on, only errors (not warnings) surface inline.

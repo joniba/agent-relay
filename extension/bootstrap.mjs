@@ -80,6 +80,14 @@ export async function startRelaySession({
   const self = await config.identity.resolve(session);
   abortIfStopped();
   const notifyRegistered = (identity) => {
+    if (
+      identity &&
+      typeof identity.name === "string" &&
+      identity.name &&
+      (!identity.id || identity.id === self.id)
+    ) {
+      self.name = identity.name;
+    }
     try {
       onRegistered?.(identity);
     } catch (err) {
@@ -164,8 +172,10 @@ export async function activatePlugins({
   failures = new Map(),
   timeoutMs = ACTIVATE_TIMEOUT_MS,
   log = () => {},
+  isStopped = () => false,
 }) {
   for (const plugin of plugins) {
+    if (isStopped()) break;
     if (typeof plugin.activate !== "function") continue;
     let timer = null;
     try {
@@ -183,8 +193,10 @@ export async function activatePlugins({
           timer.unref?.();
         }),
       ]);
+      if (isStopped()) break;
       log(`plugin activated: ${plugin.name}`);
     } catch (err) {
+      if (isStopped()) break;
       const message = (err && err.message) || String(err);
       failures.set(plugin, message);
       log(`agent-relay: plugin "${plugin.name}" failed to activate: ${message}`, {

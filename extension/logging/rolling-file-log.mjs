@@ -59,11 +59,12 @@ export function createRollingFileLog({
   let periodStart = null; // ms; lazily resolved on first write
 
   function rotate() {
+    if (!fs.existsSync(current)) return;
     if (fs.existsSync(rolled(keep))) fs.rmSync(rolled(keep), { force: true }); // drop the oldest
     for (let n = keep - 1; n >= 1; n--) {
       if (fs.existsSync(rolled(n))) fs.renameSync(rolled(n), rolled(n + 1)); // shift up
     }
-    if (fs.existsSync(current)) fs.renameSync(current, rolled(1)); // current -> .1
+    fs.renameSync(current, rolled(1)); // current -> .1
   }
 
   return function write(line, opts) {

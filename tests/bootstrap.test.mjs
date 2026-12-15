@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { startRelaySession } from "../extension/bootstrap.mjs";
+import { startRelaySession, activatePlugins } from "../extension/bootstrap.mjs";
 
 // -- fakes (no SDK, no DB) ----------------------------------------------------
 
@@ -233,4 +233,33 @@ test("isStopped during register deregisters and stops without starting delivery"
   assert.equal(deregistered, 1);
   assert.equal(t.calls.stopped, 1);
   assert.equal(t.calls.started, false);
+});
+
+test("onRegistered with a cloned identity synchronizes self.name for relay and logs", async () => {
+  const t = fakeTransport();
+  const seen = [];
+  const started = await startRelaySession({
+    session: fakeSession(),
+    config: configFor(t),
+    onRegistered: (id) => seen.push(id.name),
+    log() {},
+  });
+  t.calls.ctx.onRegistered({ ...started.self, name: "liam" });
+  assert.equal(started.self.name, "liam");
+  assert.deepEqual(seen, ["liam"]);
+});
+
+test("activatePlugins stops before invoking remaining plugins when isStopped turns true", async () => {
+  const ran = [];
+  let stopped = false;
+  await activatePlugins({
+    plugins: [
+      { name: "first", activate: async () => { ran.push("first"); stopped = true; } },
+      { name: "second", activate: async () => { ran.push("second"); } },
+    ],
+    relay: {},
+    self: { id: "s1", name: "gull" },
+    isStopped: () => stopped,
+  });
+  assert.deepEqual(ran, ["first"]);
 });

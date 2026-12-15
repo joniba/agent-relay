@@ -21,8 +21,13 @@ function writeAtomic(fs, path, value) {
   try {
     fs.writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
     fs.renameSync(temporary, path);
-  } finally {
-    removeFile(fs, temporary);
+  } catch (err) {
+    try {
+      removeFile(fs, temporary);
+    } catch {
+      // Never mask the primary write/rename failure with a cleanup error.
+    }
+    throw err;
   }
 }
 
@@ -33,8 +38,9 @@ function writeAtomic(fs, path, value) {
  * runtime's identity. Only successful registration/name-change events write a
  * name; there is no background refresh or time-based expiration.
  */
-export function createRegisteredNamePublisher({ dir, sessionId, deps = {} }) {
+export function createRegisteredNamePublisher({ dir, sessionId, deps = {}, isStopped }) {
   if (typeof sessionId !== "string" || !sessionId) throw new Error("session id is required");
+  if (isStopped?.()) return null;
   const fs = deps.fs ?? defaultFs;
   const directory = join(dir, "registered-names");
   const key = sessionKey(sessionId);
@@ -42,15 +48,10 @@ export function createRegisteredNamePublisher({ dir, sessionId, deps = {} }) {
   const path = join(directory, `${key}.${owner}.json`);
   const pointer = join(directory, `${key}.current`);
   const record = { sessionId, owner, pid: process.pid };
-  fs.mkdirSync(directory, { recursive: true });
-  try {
-    // Hide the previous run's name while this run is still connecting.
-    writeAtomic(fs, path, { ...record, name: null });
-    writeAtomic(fs, pointer, owner);
-  } catch (err) {
-    removeFile(fs, path);
-    throw err;
-  }
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // Pointing to this runtime's absent snapshot hides the previous run's name
+  // while connecting without pre-creating a file that initial publish must overwrite.
+  writeAtomic(fs, pointer, owner);
   let closed = false;
   let publishedName = null;
 

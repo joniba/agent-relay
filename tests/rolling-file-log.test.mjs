@@ -143,6 +143,20 @@ test("concurrent sessions do not rotate a new period using their cached old time
   assert.equal(fs._files.has(R(2)), false);
 });
 
+test("rollover does not shift backups when current file is momentarily absent", () => {
+  let t = 1_700_000_000_000;
+  const fs = memFs();
+  const log = createRollingFileLog({ dir: DIR, now: () => t, fs });
+  log("day1");
+  // Simulate a peer having renamed current -> .1 before writing the new current file.
+  fs.renameSync(C, R(1));
+  t += DAY;
+  log("day2");
+  assert.match(fs._files.get(R(1)).content, /day1/, "existing .1 backup was not shifted away");
+  assert.equal(fs._files.has(R(2)), false);
+  assert.match(fs._files.get(C).content, /day2/);
+});
+
 test("treats an existing log with an unparseable first line as a fresh period", () => {
   let t = 1_700_000_000_000;
   const fs = memFs();
