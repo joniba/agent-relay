@@ -674,6 +674,89 @@ test("a teardown requested during a FAILING boot is still honoured", async () =>
   assert.equal(stopped, 0);
 });
 
+test("shutdown clears ready and stops startup during identity resolution without connecting", async () => {
+  const resolving = Promise.withResolvers();
+  const resolved = Promise.withResolvers();
+  const calls = [];
+  const { startRelaySession } = await import("../extension/bootstrap.mjs");
+  const transport = {
+    init: async () => calls.push("init"),
+    register: async () => calls.push("register"),
+    startReceiving: () => calls.push("receiving"),
+    deregister: async () => calls.push("deregister"),
+    stop: async () => calls.push("stop"),
+  };
+  const h = harness({
+    config: {
+      transport,
+      credentials: { get: async () => null },
+      identity: {
+        resolve: async () => {
+          resolving.resolve();
+          await resolved.promise;
+          return h.self;
+        },
+      },
+    },
+    deps: { startRelaySession },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  const boot = runtime.start();
+  await resolving.promise;
+  await runtime.shutdown();
+  resolved.resolve();
+  await boot;
+  assert.deepEqual(calls, ["stop"]);
+  assert.equal(runtime.state().ready, false);
+  assert.ok(h.lines.every(({ msg }) => !msg.includes("connected to")));
+});
+
+test("deferred createRelayLog failure records bootError so tools report startup failure", async () => {
+  const sessionLogs = [];
+  const h = harness({
+    deps: {
+      createRelayLog: async () => { throw new Error("logger module unavailable"); },
+    },
+  });
+  h.session.log = async (msg, opts) => sessionLogs.push({ msg, opts });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  assert.equal(runtime.state().ready, false);
+  assert.match(runtime.state().bootError, /logger module unavailable/);
+  const listAgents = h.joined[0].tools.find((t) => t.name === "list_relay_agents");
+  const res = await listAgents.handler({});
+  assert.equal(res.resultType, "failure");
+  assert.match(res.textResultForLlm, /failed to start.*logger module unavailable/);
+  assert.ok(sessionLogs.some((e) => e.msg.includes("logger module unavailable") && e.opts?.level === "error"));
+});
+
+test("runtime transport failures in core tools return structured failure results", async () => {
+  const h = harness({
+    deps: {
+      startRelaySession: async () => ({
+        self: h.self,
+        transport: { deregister: async () => {}, stop: async () => {} },
+        relay: {
+          listAgents: async () => { throw new Error("database connection timed out"); },
+          sendMessage: async () => { throw new Error("socket closed"); },
+          stop: async () => {},
+        },
+      }),
+    },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  assert.equal(runtime.state().ready, true);
+  const listRes = await h.joined[0].tools.find((t) => t.name === "list_relay_agents").handler({});
+  assert.equal(listRes.resultType, "failure");
+  assert.match(listRes.textResultForLlm, /Could not list agent-relay sessions: database connection timed out/);
+  const sendRes = await h.joined[0].tools.find((t) => t.name === "send_message").handler({ to: "gull", content: "hi" });
+  assert.equal(sendRes.resultType, "failure");
+  assert.match(sendRes.textResultForLlm, /Could not send message: socket closed/);
+  await runtime.shutdown();
+  assert.equal(runtime.state().ready, false);
+});
+
 // -- activation ---------------------------------------------------------------
 
 test("plugins are activated after registration, in load order, before ready", async () => {

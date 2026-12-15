@@ -194,3 +194,43 @@ test("register failure (after a successful init) stops the transport and propaga
   assert.equal(t.calls.stopped, 1, "a half-opened transport is released");
   assert.equal(t.calls.started, false);
 });
+
+test("isStopped during identity resolution aborts before transport init or receiving", async () => {
+  const t = fakeTransport();
+  let stopped = false;
+  const config = {
+    ...configFor(t),
+    identity: {
+      async resolve(session) {
+        stopped = true;
+        return { id: session.sessionId, name: "gull" };
+      },
+    },
+  };
+  await assert.rejects(
+    () => startRelaySession({ session: fakeSession(), config, log() {}, isStopped: () => stopped }),
+    /stopped during startup/,
+  );
+  assert.equal(t.calls.init, 0);
+  assert.equal(t.calls.register, 0);
+  assert.equal(t.calls.started, false);
+});
+
+test("isStopped during register deregisters and stops without starting delivery", async () => {
+  const t = fakeTransport();
+  let stopped = false;
+  let deregistered = 0;
+  const origRegister = t.register;
+  t.register = async (self) => {
+    await origRegister(self);
+    stopped = true;
+  };
+  t.deregister = async () => { deregistered += 1; };
+  await assert.rejects(
+    () => startRelaySession({ session: fakeSession(), config: configFor(t), log() {}, isStopped: () => stopped }),
+    /stopped during startup/,
+  );
+  assert.equal(deregistered, 1);
+  assert.equal(t.calls.stopped, 1);
+  assert.equal(t.calls.started, false);
+});

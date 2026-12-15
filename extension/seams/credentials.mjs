@@ -10,6 +10,11 @@
  * @typedef {object} CredentialProvider
  * @property {() => Promise<Credentials|null>} get
  *   Return credentials for the transport, or null when none are needed.
+ *   A rejected error with `retryable === false` signals that startup should not
+ *   retry acquisition.
+ * @property {() => Promise<void>|void} [close]
+ *   Optional cleanup hook invoked when the transport stops to cancel in-flight
+ *   acquisition and release cached credential material.
  */
 
 /**

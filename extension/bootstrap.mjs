@@ -56,14 +56,29 @@ export const ACTIVATE_TIMEOUT_MS = 15_000;
  * @param {import('./seams/log.mjs').Logger} [deps.log]  Diagnostic logger (tee'd to the sink).
  * @param {(self: import('./seams/identity.mjs').AgentIdentity) => void} [deps.onRegistered]
  *   Optional notification after registration, including transport-owned reconnects.
+ * @param {() => boolean} [deps.isStopped]
+ *   Optional cancellation check polled across awaited startup stages so teardown
+ *   during bootstrap cannot proceed into transport initialization or receiving.
  * @returns {Promise<{
  *   relay: ReturnType<typeof createRelay>,
  *   self: import('./seams/identity.mjs').AgentIdentity,
  *   transport: import('./seams/transport.mjs').Transport,
  * }>}
  */
-export async function startRelaySession({ session, config, log, onRegistered }) {
+export async function startRelaySession({
+  session,
+  config,
+  log,
+  onRegistered,
+  isStopped = () => false,
+}) {
+  const abortIfStopped = () => {
+    if (isStopped()) throw new Error("agent-relay stopped during startup");
+  };
+
+  abortIfStopped();
   const self = await config.identity.resolve(session);
+  abortIfStopped();
   const notifyRegistered = (identity) => {
     try {
       onRegistered?.(identity);
@@ -82,7 +97,12 @@ export async function startRelaySession({ session, config, log, onRegistered }) 
     await config.transport.init({
       self, credentials: config.credentials, onRegistered: notifyRegistered,
     });
+    abortIfStopped();
     await config.transport.register(self);
+    if (isStopped()) {
+      await Promise.resolve().then(() => config.transport.deregister?.(self)).catch(() => {});
+      throw new Error("agent-relay stopped during startup");
+    }
   } catch (err) {
     // init() succeeded but register() failed (or init() itself failed) - release
     // the (possibly half-opened) transport so it can't leak, then propagate.
