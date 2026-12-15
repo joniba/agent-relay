@@ -13,8 +13,8 @@
  *   A rejected error with `retryable === false` signals that startup should not
  *   retry acquisition.
  * @property {() => Promise<void>|void} [close]
- *   Optional cleanup hook invoked when the transport stops to cancel in-flight
- *   acquisition and release cached credential material.
+ *   Optional idempotent cleanup hook invoked on teardown (possibly before `get()`
+ *   or more than once) to cancel in-flight acquisition and release cached material.
  */
 
 /**

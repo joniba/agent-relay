@@ -125,8 +125,11 @@ export function createExtensionRuntime({
 
   const errorMessage = (err) => {
     if (err instanceof AggregateError) {
-      const causes = err.errors.map(errorMessage).join("; ");
-      return causes ? `${err.message}: ${causes}` : err.message;
+      const causes = Array.isArray(err.errors)
+        ? err.errors.map(errorMessage).filter(Boolean).join("; ")
+        : "";
+      if (err.message && causes) return `${err.message}: ${causes}`;
+      return err.message || causes || String(err);
     }
     return (err && err.message) || String(err);
   };
@@ -310,12 +313,16 @@ export function createExtensionRuntime({
     }
   }
 
+  function teardown() {
+    pendingShutdown = (pendingShutdown ?? Promise.resolve()).then(runTeardown);
+    return pendingShutdown;
+  }
+
   /** Deregister presence then stop the transport. Coalesced and idempotent. */
   async function shutdown() {
     stopRequested = true;
     ready = false;
-    pendingShutdown = (pendingShutdown ?? Promise.resolve()).then(runTeardown);
-    return pendingShutdown;
+    return teardown();
   }
 
   async function start() {
@@ -458,11 +465,15 @@ export function createExtensionRuntime({
       // silently, or the process exited first. With it, a log that stops here says
       // exactly which.
       relayLog(`connecting via ${config.remote ? "remote" : "local"} transport…`);
+      let registrationNotified = false;
       const started = await startRelaySession({
         session,
         config,
         log: relayLog,
-        onRegistered: publishRegisteredName,
+        onRegistered: (identity) => {
+          registrationNotified = true;
+          publishRegisteredName(identity);
+        },
         isStopped: () => stopRequested,
       });
       relay = started.relay;
@@ -470,7 +481,7 @@ export function createExtensionRuntime({
       transport = started.transport;
       if (stopRequested) return;
       // Fallback for mocked/legacy startRelaySession wrappers that did not invoke onRegistered.
-      publishRegisteredName(self);
+      if (!registrationNotified) publishRegisteredName(self);
       // File-only registration detail (id/name) for the log; the human-facing
       // confirmation is the single terminal line below.
       relayLog(`registered id=${String(self.id ?? "").slice(0, 8)} name=${self.name}`);
@@ -503,7 +514,7 @@ export function createExtensionRuntime({
       // for this session - no silent fallback to a different mesh.
       ready = false;
       bootError = errorMessage(err);
-      await runTeardown();
+      await teardown();
       if (!stopRequested) {
         const failureLine = `agent-relay failed to start: ${bootError}`;
         if (relayLogReady) {

@@ -135,7 +135,9 @@ test("registration notifications cross the transport seam and cannot break regis
   assert.deepEqual(seen, ["gull"], "initial registration notifies once even if transport omits ctx.onRegistered");
   assert.doesNotThrow(() => t.calls.ctx.onRegistered({ ...registered.self, name: "changed" }));
   t.calls.ctx.onRegistered({ id: "other-session", name: "wrong-peer" });
-  assert.deepEqual(seen, ["gull", "changed"], "mismatched session id is ignored");
+  t.calls.ctx.onRegistered({ id: "", name: "empty-id-peer" });
+  t.calls.ctx.onRegistered({ name: "missing-id-peer" });
+  assert.deepEqual(seen, ["gull", "changed"], "mismatched, empty, or missing session id is ignored");
   assert.equal(registered.self.name, "changed");
   assert.match(logs[0], /registration notification failed: display unavailable/);
   assert.equal(t.stopped, false);

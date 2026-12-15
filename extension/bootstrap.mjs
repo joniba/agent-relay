@@ -83,7 +83,7 @@ export async function startRelaySession({
   const notifyRegistered = (identity) => {
     if (isStopped()) return;
     if (!identity || typeof identity.name !== "string" || !identity.name) return;
-    if (identity.id && identity.id !== self.id) return;
+    if (identity.id !== self.id) return;
     self.name = identity.name;
     notifiedInitial = true;
     try {

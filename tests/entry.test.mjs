@@ -757,6 +757,22 @@ test("runtime transport failures in core tools return structured failure results
   const sendRes = await h.joined[0].tools.find((t) => t.name === "send_message").handler({ to: "gull", content: "hi" });
   assert.equal(sendRes.resultType, "failure");
   assert.match(sendRes.textResultForLlm, /Could not send message: socket closed/);
+  // Empty-message AggregateError (e.g. Node Happy Eyeballs ECONNREFUSED) formats causes without double colons.
+  h.deps.startRelaySession = async () => ({
+    self: h.self,
+    transport: { deregister: async () => {}, stop: async () => {} },
+    relay: {
+      listAgents: async () => { throw new AggregateError([new Error("ECONNREFUSED 127.0.0.1"), new Error("ECONNREFUSED ::1")], ""); },
+      sendMessage: async () => ({ ok: true, id: "m1" }),
+      stop: async () => {},
+    },
+  });
+  const aggRuntime = createExtensionRuntime(h.deps);
+  await aggRuntime.start();
+  const aggRes = await h.joined[1].tools.find((t) => t.name === "list_relay_agents").handler({});
+  assert.equal(aggRes.resultType, "failure");
+  assert.equal(aggRes.textResultForLlm, "Could not list agent-relay sessions: ECONNREFUSED 127.0.0.1; ECONNREFUSED ::1");
+  await aggRuntime.shutdown();
   await runtime.shutdown();
   assert.equal(runtime.state().ready, false);
   const afterStop = await h.joined[0].tools.find((t) => t.name === "list_relay_agents").handler({});
