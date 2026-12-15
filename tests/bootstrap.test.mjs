@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { startRelaySession } from "../extension/bootstrap.mjs";
+import { startRelaySession, activatePlugins } from "../extension/bootstrap.mjs";
 
 // -- fakes (no SDK, no DB) ----------------------------------------------------
 
@@ -120,6 +120,42 @@ test("passes the resolved credentials into the transport's init ctx", async () =
   assert.equal(t.calls.ctx.self.name, "gull");
 });
 
+test("registration notifications cross the transport seam and cannot break registration", async () => {
+  const t = fakeTransport();
+  const seen = [];
+  const logs = [];
+  const registered = await startRelaySession({
+    session: fakeSession(), config: configFor(t),
+    onRegistered: (identity) => {
+      seen.push(identity.name);
+      if (identity.name === "changed") throw new Error("display unavailable");
+    },
+    log: (message) => logs.push(message),
+  });
+  assert.deepEqual(seen, ["gull"], "initial registration notifies once even if transport omits ctx.onRegistered");
+  assert.doesNotThrow(() => t.calls.ctx.onRegistered({ ...registered.self, name: "changed" }));
+  t.calls.ctx.onRegistered({ id: "other-session", name: "wrong-peer" });
+  t.calls.ctx.onRegistered({ id: "", name: "empty-id-peer" });
+  t.calls.ctx.onRegistered({ name: "missing-id-peer" });
+  assert.deepEqual(seen, ["gull", "changed"], "mismatched, empty, or missing session id is ignored");
+  assert.equal(registered.self.name, "changed");
+  assert.match(logs[0], /registration notification failed: display unavailable/);
+  assert.equal(t.stopped, false);
+});
+
+test("arbitrary observer failures and broken diagnostics cannot break committed registration", async () => {
+  for (const thrown of [null, undefined, "unavailable"]) {
+    const t = fakeTransport();
+    t.register = async (self) => t.calls.ctx.onRegistered(self);
+    await assert.doesNotReject(startRelaySession({
+      session: fakeSession(), config: configFor(t),
+      onRegistered: () => { throw thrown; },
+      log: () => { throw new Error("log unavailable"); },
+    }));
+    assert.equal(t.stopped, false);
+  }
+});
+
 test("the started relay is live and delivers a message to the session", async () => {
   const t = fakeTransport();
   const session = fakeSession();
@@ -161,4 +197,73 @@ test("register failure (after a successful init) stops the transport and propaga
   assert.equal(t.calls.register, 1);
   assert.equal(t.calls.stopped, 1, "a half-opened transport is released");
   assert.equal(t.calls.started, false);
+});
+
+test("isStopped during identity resolution aborts before transport init or receiving", async () => {
+  const t = fakeTransport();
+  let stopped = false;
+  const config = {
+    ...configFor(t),
+    identity: {
+      async resolve(session) {
+        stopped = true;
+        return { id: session.sessionId, name: "gull" };
+      },
+    },
+  };
+  await assert.rejects(
+    () => startRelaySession({ session: fakeSession(), config, log() {}, isStopped: () => stopped }),
+    /stopped during startup/,
+  );
+  assert.equal(t.calls.init, 0);
+  assert.equal(t.calls.register, 0);
+  assert.equal(t.calls.started, false);
+});
+
+test("isStopped during register deregisters and stops without starting delivery", async () => {
+  const t = fakeTransport();
+  let stopped = false;
+  let deregistered = 0;
+  const origRegister = t.register;
+  t.register = async (self) => {
+    await origRegister(self);
+    stopped = true;
+  };
+  t.deregister = async () => { deregistered += 1; };
+  await assert.rejects(
+    () => startRelaySession({ session: fakeSession(), config: configFor(t), log() {}, isStopped: () => stopped }),
+    /stopped during startup/,
+  );
+  assert.equal(deregistered, 1);
+  assert.equal(t.calls.stopped, 1);
+  assert.equal(t.calls.started, false);
+});
+
+test("onRegistered with a cloned identity synchronizes self.name for relay and logs", async () => {
+  const t = fakeTransport();
+  const seen = [];
+  const started = await startRelaySession({
+    session: fakeSession(),
+    config: configFor(t),
+    onRegistered: (id) => seen.push(id.name),
+    log() {},
+  });
+  t.calls.ctx.onRegistered({ ...started.self, name: "liam" });
+  assert.equal(started.self.name, "liam");
+  assert.deepEqual(seen, ["gull", "liam"]);
+});
+
+test("activatePlugins stops before invoking remaining plugins when isStopped turns true", async () => {
+  const ran = [];
+  let stopped = false;
+  await activatePlugins({
+    plugins: [
+      { name: "first", activate: async () => { ran.push("first"); stopped = true; } },
+      { name: "second", activate: async () => { ran.push("second"); } },
+    ],
+    relay: {},
+    self: { id: "s1", name: "gull" },
+    isStopped: () => stopped,
+  });
+  assert.deepEqual(ran, ["first"]);
 });

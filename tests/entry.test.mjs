@@ -21,6 +21,7 @@ function harness(overrides = {}) {
   const order = [];
   const lines = [];
   const deregistered = [];
+  const names = [];
   let stopped = 0;
 
   const session = { sessionId: "abcdef01-2345-6789", log: async () => {} };
@@ -63,7 +64,10 @@ function harness(overrides = {}) {
     // Capture the booting state per line. Discarding `isBooting` is how a whole
     // class of "logged, but nowhere anyone reads" bugs stays invisible.
     createRelayLog: ({ isBooting }) => (msg) => lines.push({ msg, booting: isBooting() }),
-    aliasFor: () => "loon",
+    createRegisteredNamePublisher: () => ({
+      publish: (name) => names.push(name),
+      close: () => {},
+    }),
     env: {},
   };
 
@@ -81,6 +85,7 @@ function harness(overrides = {}) {
     self,
     stopped: () => stopped,
     deregistered,
+    names,
   };
 }
 
@@ -170,7 +175,7 @@ test("before the relay is ready, tools report a TRANSIENT not-ready state", asyn
   const early = await listAgents.handler({});
   assert.match(early.textResultForLlm, /still connecting/);
   // Says HOW LONG: "in a moment" invited an immediate retry that fails identically.
-  assert.match(early.textResultForLlm, /20 seconds/);
+  assert.match(early.textResultForLlm, /more than a minute/);
 
   // After a terminal boot failure the message becomes the actual cause, not "try again".
   await runtime.start();
@@ -404,6 +409,83 @@ test("one plugin's failure does not disable a same-named plugin's tools", async 
 
 // -- buffered diagnostics -----------------------------------------------------
 
+test("registration publishes the chosen name, not the environment's preview", async () => {
+  const h = harness({ deps: { env: { AGENT_RELAY_NAME: "preview" } } });
+  h.deps.startRelaySession = async () => {
+    assert.deepEqual(h.names, [], "must not publish before registration");
+    return { self: h.self, relay: {}, transport: {} };
+  };
+  await createExtensionRuntime(h.deps).start();
+  assert.deepEqual(h.names, ["loon"]);
+});
+
+test("transport re-registration refreshes the published name, but never after shutdown", async () => {
+  const h = harness();
+  let onRegistered;
+  h.deps.startRelaySession = async (args) => {
+    onRegistered = args.onRegistered;
+    return { self: h.self, relay: {}, transport: {} };
+  };
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  onRegistered({ ...h.self, name: "liam" });
+  assert.deepEqual(h.names, ["loon", "liam"]);
+  await runtime.shutdown();
+  onRegistered({ ...h.self, name: "rick" });
+  assert.deepEqual(h.names, ["loon", "liam"]);
+});
+
+test("statusline publication failures are logged without disabling messaging", async () => {
+  for (const failAt of ["initialize", "publish"]) {
+    const h = harness({
+      deps: {
+        createRegisteredNamePublisher: () => {
+          if (failAt === "initialize") throw new Error("read-only directory");
+          return {
+            publish: () => { throw new Error("disk full"); },
+            close: () => {},
+          };
+        },
+      },
+    });
+    const runtime = createExtensionRuntime(h.deps);
+    await runtime.start();
+    assert.equal(runtime.state().ready, true);
+    assert.ok(h.lines.some(({ msg }) => msg.includes(`could not ${failAt} registered statusline name`)));
+  }
+});
+
+test("failed registration publishes no name and closes its snapshot lifetime", async () => {
+  let closed = 0;
+  const h = harness({
+    deps: {
+      startRelaySession: async () => { throw new Error("registration failed"); },
+      createRegisteredNamePublisher: () => ({
+        publish: (name) => h.names.push(name),
+        close: () => { closed += 1; },
+      }),
+    },
+  });
+  await createExtensionRuntime(h.deps).start();
+  assert.deepEqual(h.names, []);
+  assert.equal(closed, 1);
+});
+
+test("diagnostic tags use the session id before registration and chosen name afterwards", async () => {
+  const tags = [];
+  const h = harness({
+    deps: {
+      env: { AGENT_RELAY_NAME: "preview" },
+      createRollingFileLog: ({ tag }) => () => tags.push(tag()),
+      createRelayLog: ({ fileLog }) => fileLog,
+    },
+  });
+  await createExtensionRuntime(h.deps).start();
+  assert.equal(tags[0], h.session.sessionId.slice(0, 8));
+  assert.equal(tags.at(-1), `loon ${h.session.sessionId.slice(0, 8)}`);
+  assert.ok(tags.every((tag) => !tag.includes("preview")));
+});
+
 test("plugin-load diagnostics are buffered and replayed inside the booting window", async () => {
   const h = harness();
   await createExtensionRuntime(h.deps).start();
@@ -457,6 +539,11 @@ test("a transport warning during startRelaySession still surfaces inside the boo
 
 test("shutdown deregisters presence then stops the relay, and is idempotent", async () => {
   const h = harness();
+  let closed = 0;
+  h.deps.createRegisteredNamePublisher = () => ({
+    publish: () => {},
+    close: () => { closed += 1; },
+  });
   const runtime = createExtensionRuntime(h.deps);
   await runtime.start();
 
@@ -465,12 +552,86 @@ test("shutdown deregisters presence then stops the relay, and is idempotent", as
 
   assert.deepEqual(h.deregistered, [h.self.id]);
   assert.equal(h.stopped(), 1);
+  assert.equal(closed, 1);
 });
 
 test("shutdown before the relay exists does not throw", async () => {
   const h = harness();
   await createExtensionRuntime(h.deps).shutdown();
   assert.deepEqual(h.deregistered, []);
+});
+
+test("shutdown stops a transport while authorization is still pending", async () => {
+  let announce;
+  let release;
+  const pending = new Promise(resolve => { announce = resolve; });
+  const stopped = new Promise(resolve => { release = resolve; });
+  let stops = 0;
+  const h = harness({
+    config: { transport: { stop: async () => { stops++; release(); } } },
+    deps: {
+      startRelaySession: async () => {
+        announce();
+        await stopped;
+        throw new Error("authorization cancelled");
+      },
+    },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  const boot = runtime.start();
+  await pending;
+  await runtime.shutdown();
+  await boot;
+  assert.ok(stops >= 1);
+  assert.match(runtime.state().bootError, /authorization cancelled/);
+});
+
+test("tools are joined before deferred logging and registered-name code loads", async () => {
+  const h = harness();
+  const later = [];
+  const publisher = h.deps.createRegisteredNamePublisher;
+  h.deps.createRollingFileLog = async () => { later.push(h.joined.length); return () => {}; };
+  h.deps.createRelayLog = async ({ isBooting }) => {
+    later.push(h.joined.length);
+    return msg => h.lines.push({ msg, booting: isBooting() });
+  };
+  h.deps.createRegisteredNamePublisher = async () => {
+    later.push(h.joined.length);
+    return publisher();
+  };
+  await createExtensionRuntime(h.deps).start();
+  assert.deepEqual(later, [1, 1, 1]);
+  assert.equal(h.joined[0].tools.length, 2);
+  assert.deepEqual(h.names, ["loon"]);
+});
+
+test("shutdown during deferred publisher loading clears it without connecting", async () => {
+  const loading = Promise.withResolvers();
+  const loaded = Promise.withResolvers();
+  let closed = 0;
+  const h = harness({
+    config: { transport: { stop: async () => {} } },
+    deps: {
+      createRegisteredNamePublisher: async () => {
+        loading.resolve();
+        await loaded.promise;
+        return {
+          publish: (name) => h.names.push(name),
+          close: () => { closed++; },
+        };
+      },
+    },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  const boot = runtime.start();
+  await loading.promise;
+  await runtime.shutdown();
+  loaded.resolve();
+  await boot;
+  assert.deepEqual(h.order, ["createConfig", "joinSession"]);
+  assert.deepEqual(h.names, []);
+  assert.equal(closed, 1);
+  assert.equal(runtime.state().ready, false);
 });
 
 test("a teardown requested DURING boot is honoured once boot completes", async () => {
@@ -511,6 +672,141 @@ test("a teardown requested during a FAILING boot is still honoured", async () =>
   assert.equal(runtime.state().ready, false);
   assert.match(runtime.state().bootError, /transport down/);
   assert.equal(stopped, 0);
+});
+
+test("shutdown clears ready and stops startup during identity resolution without connecting", async () => {
+  const resolving = Promise.withResolvers();
+  const resolved = Promise.withResolvers();
+  const calls = [];
+  const { startRelaySession } = await import("../extension/bootstrap.mjs");
+  const transport = {
+    init: async () => calls.push("init"),
+    register: async () => calls.push("register"),
+    startReceiving: () => calls.push("receiving"),
+    deregister: async () => calls.push("deregister"),
+    stop: async () => calls.push("stop"),
+  };
+  const h = harness({
+    config: {
+      transport,
+      credentials: { get: async () => null },
+      identity: {
+        resolve: async () => {
+          resolving.resolve();
+          await resolved.promise;
+          return h.self;
+        },
+      },
+    },
+    deps: { startRelaySession },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  const boot = runtime.start();
+  await resolving.promise;
+  await runtime.shutdown();
+  resolved.resolve();
+  await boot;
+  assert.deepEqual(calls, ["stop"]);
+  assert.equal(runtime.state().ready, false);
+  assert.ok(h.lines.every(({ msg }) => !msg.includes("connected to")));
+  assert.ok(h.lines.every(({ msg }) => !msg.includes("failed to start")));
+  const afterStop = await h.joined[0].tools.find((t) => t.name === "list_relay_agents").handler({});
+  assert.equal(afterStop.resultType, "failure");
+  assert.match(afterStop.textResultForLlm, /shut down/i);
+});
+
+test("deferred createRelayLog failure records bootError so tools report startup failure", async () => {
+  const sessionLogs = [];
+  const h = harness({
+    deps: {
+      createRelayLog: async () => { throw new Error("logger module unavailable"); },
+    },
+  });
+  h.session.log = async (msg, opts) => sessionLogs.push({ msg, opts });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  assert.equal(runtime.state().ready, false);
+  assert.match(runtime.state().bootError, /logger module unavailable/);
+  const listAgents = h.joined[0].tools.find((t) => t.name === "list_relay_agents");
+  const res = await listAgents.handler({});
+  assert.equal(res.resultType, "failure");
+  assert.match(res.textResultForLlm, /failed to start.*logger module unavailable/);
+  assert.ok(sessionLogs.some((e) => e.msg.includes("logger module unavailable") && e.opts?.level === "error"));
+});
+
+test("runtime transport failures in core tools return structured failure results", async () => {
+  const h = harness({
+    deps: {
+      startRelaySession: async () => ({
+        self: h.self,
+        transport: { deregister: async () => {}, stop: async () => {} },
+        relay: {
+          listAgents: async () => { throw new Error("database connection timed out"); },
+          sendMessage: async () => { throw new Error("socket closed"); },
+          stop: async () => {},
+        },
+      }),
+    },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  assert.equal(runtime.state().ready, true);
+  const listRes = await h.joined[0].tools.find((t) => t.name === "list_relay_agents").handler({});
+  assert.equal(listRes.resultType, "failure");
+  assert.match(listRes.textResultForLlm, /Could not list agent-relay sessions: database connection timed out/);
+  const sendRes = await h.joined[0].tools.find((t) => t.name === "send_message").handler({ to: "gull", content: "hi" });
+  assert.equal(sendRes.resultType, "failure");
+  assert.match(sendRes.textResultForLlm, /Could not send message: socket closed/);
+  // Empty-message AggregateError (e.g. Node Happy Eyeballs ECONNREFUSED) formats causes without double colons.
+  h.deps.startRelaySession = async () => ({
+    self: h.self,
+    transport: { deregister: async () => {}, stop: async () => {} },
+    relay: {
+      listAgents: async () => { throw new AggregateError([new Error("ECONNREFUSED 127.0.0.1"), new Error("ECONNREFUSED ::1")], ""); },
+      sendMessage: async () => ({ ok: true, id: "m1" }),
+      stop: async () => {},
+    },
+  });
+  const aggRuntime = createExtensionRuntime(h.deps);
+  await aggRuntime.start();
+  const aggRes = await h.joined[1].tools.find((t) => t.name === "list_relay_agents").handler({});
+  assert.equal(aggRes.resultType, "failure");
+  assert.equal(aggRes.textResultForLlm, "Could not list agent-relay sessions: ECONNREFUSED 127.0.0.1; ECONNREFUSED ::1");
+  await aggRuntime.shutdown();
+  await runtime.shutdown();
+  assert.equal(runtime.state().ready, false);
+  const afterStop = await h.joined[0].tools.find((t) => t.name === "list_relay_agents").handler({});
+  assert.equal(afterStop.resultType, "failure");
+  assert.match(afterStop.textResultForLlm, /shut down/i);
+});
+
+test("shutdown during createConfig aborts before joinSession and stops transport", async () => {
+  const loading = Promise.withResolvers();
+  const loaded = Promise.withResolvers();
+  let stopped = 0;
+  const h = harness({
+    deps: {
+      createConfig: async () => {
+        h.order.push("createConfig");
+        loading.resolve();
+        await loaded.promise;
+        return {
+          tools: [], briefings: [], plugins: [], interceptors: [], remote: false,
+          transport: { stop: async () => { stopped++; } },
+        };
+      },
+    },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  const boot = runtime.start();
+  await loading.promise;
+  await runtime.shutdown();
+  loaded.resolve();
+  await boot;
+  assert.deepEqual(h.order, ["createConfig"]);
+  assert.equal(h.joined.length, 0);
+  assert.equal(stopped, 1);
+  assert.equal(runtime.state().ready, false);
 });
 
 // -- activation ---------------------------------------------------------------

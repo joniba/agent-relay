@@ -39,7 +39,7 @@ const defaultFs = {
  * @param {string} opts.dir                directory the logs live in (created on demand)
  * @param {number} [opts.rotateAfterMs]    age at which the current file rotates (default 24h)
  * @param {number} [opts.keep]             rolled files retained besides the current (default 3)
- * @param {string} [opts.tag]              per-session tag prefixed on every line, e.g.
+ * @param {string|(() => string)} [opts.tag] per-session tag prefixed on every line, e.g.
  *                                         "loon 0c854195" (alias + session-id prefix)
  * @param {() => number} [opts.now]        clock seam, ms since epoch (default Date.now)
  * @param {typeof defaultFs} [opts.fs]     fs seam for tests
@@ -59,14 +59,13 @@ export function createRollingFileLog({
   let periodStart = null; // ms; lazily resolved on first write
 
   function rotate() {
+    if (!fs.existsSync(current)) return;
     if (fs.existsSync(rolled(keep))) fs.rmSync(rolled(keep), { force: true }); // drop the oldest
     for (let n = keep - 1; n >= 1; n--) {
       if (fs.existsSync(rolled(n))) fs.renameSync(rolled(n), rolled(n + 1)); // shift up
     }
-    if (fs.existsSync(current)) fs.renameSync(current, rolled(1)); // current -> .1
+    fs.renameSync(current, rolled(1)); // current -> .1
   }
-
-  const prefix = tag ? `[${tag}] ` : "";
 
   return function write(line, opts) {
     try {
@@ -76,9 +75,16 @@ export function createRollingFileLog({
       // timestamp (deterministic + platform-independent); else start fresh now.
       if (periodStart === null) periodStart = fileStart(fs, current) ?? t;
       if (t - periodStart >= rotateAfterMs) {
-        rotate();
-        periodStart = t;
+        const sharedPeriod = fileStart(fs, current);
+        if (sharedPeriod !== null && t - sharedPeriod < rotateAfterMs) {
+          periodStart = sharedPeriod;
+        } else {
+          rotate();
+          periodStart = t;
+        }
       }
+      const currentTag = typeof tag === "function" ? tag() : tag;
+      const prefix = currentTag ? `[${currentTag}] ` : "";
       fs.appendFileSync(
         current,
         `${new Date(t).toISOString()} ${prefix}${levelLabel(opts)} ${line}\n`,

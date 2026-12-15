@@ -74,6 +74,18 @@ test("does NOT rotate while the current file is younger than the window", () => 
   assert.match(fs._files.get(C).content, /a\n.*b\n/s, "both lines in the current file");
 });
 
+test("a dynamic tag follows the registered name without recreating the logger", () => {
+  const fs = memFs();
+  let tag = "0c854195";
+  const log = createRollingFileLog({ dir: DIR, tag: () => tag, fs });
+  log("connecting");
+  tag = "liam 0c854195";
+  log("registered");
+  const lines = fs._files.get(C).content.trimEnd().split("\n");
+  assert.match(lines[0], /\[0c854195\] INFO  connecting$/);
+  assert.match(lines[1], /\[liam 0c854195\] INFO  registered$/);
+});
+
 test("rotates current -> .1 once the window elapses", () => {
   let t = 1_700_000_000_000;
   const fs = memFs(() => t);
@@ -114,6 +126,35 @@ test("resumes the current period across a restart via the first-line timestamp",
   createRollingFileLog({ dir: DIR, now: () => t, fs })("second");
   assert.match(fs._files.get(R(1)).content, /first/, "the pre-restart period rotated out");
   assert.match(fs._files.get(C).content, /second/);
+});
+
+test("concurrent sessions do not rotate a new period using their cached old timestamp", () => {
+  let t = 1_700_000_000_000;
+  const fs = memFs();
+  const first = createRollingFileLog({ dir: DIR, now: () => t, fs });
+  const second = createRollingFileLog({ dir: DIR, now: () => t, fs });
+  first("old first");
+  second("old second");
+  t += DAY;
+  first("new first");
+  second("new second");
+  assert.match(fs._files.get(C).content, /new first[\s\S]*new second/);
+  assert.match(fs._files.get(R(1)).content, /old first[\s\S]*old second/);
+  assert.equal(fs._files.has(R(2)), false);
+});
+
+test("rollover does not shift backups when current file is momentarily absent", () => {
+  let t = 1_700_000_000_000;
+  const fs = memFs();
+  const log = createRollingFileLog({ dir: DIR, now: () => t, fs });
+  log("day1");
+  // Simulate a peer having renamed current -> .1 before writing the new current file.
+  fs.renameSync(C, R(1));
+  t += DAY;
+  log("day2");
+  assert.match(fs._files.get(R(1)).content, /day1/, "existing .1 backup was not shifted away");
+  assert.equal(fs._files.has(R(2)), false);
+  assert.match(fs._files.get(C).content, /day2/);
 });
 
 test("treats an existing log with an unparseable first line as a fresh period", () => {

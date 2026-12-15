@@ -1,5 +1,11 @@
 # agent-relay
 
+Startup publishes core and plugin tools before loading identity, relay processing,
+and file-logging code that is not needed for tool registration. The extension log
+records the registration time; remote authorization can continue afterward while
+tools clearly report that connection is still in progress. Shared file-log rotation
+checks whether another session has already opened a new logging period.
+
 > Minimal, unopinionated cross-session messaging for the GitHub Copilot CLI. One
 > running session can send a message to another and **wake it into a turn** — no
 > human at the keyboard — using the first-party `session.send()` SDK primitive.
@@ -90,6 +96,24 @@ copilot --experimental
 
 The alias also renders below your prompt as `[stone]` via the Copilot **statusline**
 (wired up by the installer; pass `--no-statusline` to skip).
+It reads the actual registered name from a small local snapshot, including any
+collision resolution. It stays empty until registration succeeds, or if the
+snapshot is unavailable; it never guesses an alias or contacts the transport.
+Sessions already running older code publish no snapshot and need to reload the
+extension before their registered name can appear.
+Transports that automatically re-register should invoke the optional
+`TransportContext.onRegistered(self)` notification after each successful commit;
+this keeps the snapshot current when a reconnect changes the alias.
+Snapshots are written when registration succeeds and when a later registration
+changes the name, not on a timer. Unchanged names cause no repeated writes and do
+not expire with elapsed time. Each runtime writes its own snapshot; shutdown
+removes that runtime's snapshot. Small per-session
+index files and crash remnants remain in the data directory until it is cleaned.
+This is best-effort display state: if two runtimes share a session ID and selecting
+the newer runtime's saved name fails, the older runtime's label can persist.
+Synchronous file access can also delay rendering or relay callbacks on unhealthy
+or redirected storage. In these cases, use `list_relay_agents` as the authority
+rather than relying on the label.
 
 ## Usage
 

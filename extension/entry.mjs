@@ -22,7 +22,6 @@
 // the same fail-loud-but-visible contract the entry had before the reorder.
 
 import { formatRoster } from "./roster.mjs";
-import { activatePlugins } from "./bootstrap.mjs";
 import { join } from "node:path";
 
 /**
@@ -90,9 +89,9 @@ function guardPluginTools(plugins, failures, relayUnusable) {
  * @param {(opts: object) => Promise<any>} deps.createConfig
  * @param {(opts: object) => Promise<any>} deps.startRelaySession
  * @param {() => string} deps.resolveDataDir
- * @param {(opts: object) => Function} deps.createRollingFileLog
- * @param {(opts: object) => Function} deps.createRelayLog
- * @param {(id: string) => string} deps.aliasFor
+ * @param {(opts: object) => Function|Promise<Function>} deps.createRollingFileLog
+ * @param {(opts: object) => Function|Promise<Function>} deps.createRelayLog
+ * @param {(opts: object) => { publish: Function, close: Function }|Promise<{ publish: Function, close: Function }>} deps.createRegisteredNamePublisher
  * @param {NodeJS.ProcessEnv} [deps.env]
  * @returns {{ start: () => Promise<void>, shutdown: () => Promise<void>, state: () => object }}
  */
@@ -103,19 +102,37 @@ export function createExtensionRuntime({
   resolveDataDir,
   createRollingFileLog,
   createRelayLog,
-  aliasFor,
+  createRegisteredNamePublisher,
   env = process.env,
 }) {
   let relay = null;
   let self = null;
   let transport = null;
+  let credentials = null;
   let session = null;
   let ready = false; // true only after a fully successful bootstrap (relay started)
   let bootError = null; // set if plugin loading or bootstrap failed (terminal, not transient)
-  let cleanedUp = false;
+  let stopRequested = false;
+  let pendingShutdown = null;
+  let deregisteredSelf = false;
+  let closedCredentials = false;
+  let stoppedTarget = null;
   let loadedPlugins = [];
+  let namePublisher = null;
+  let relayLog = () => {};
   /** plugin record -> activation failure message. Read by guarded tool handlers. */
   const pluginFailures = new Map();
+
+  const errorMessage = (err) => {
+    if (err instanceof AggregateError) {
+      const causes = Array.isArray(err.errors)
+        ? err.errors.map(errorMessage).filter(Boolean).join("; ")
+        : "";
+      if (err.message && causes) return `${err.message}: ${causes}`;
+      return err.message || causes || String(err);
+    }
+    return (err && err.message) || String(err);
+  };
 
   /**
    * Briefing text from plugins that are actually usable.
@@ -131,20 +148,24 @@ export function createExtensionRuntime({
       .map((p) => p.briefing);
   }
 
-  /** Result returned by tools before the relay is usable (booting OR boot-failed). */
+  /** Result returned by tools before the relay is usable (booting, boot-failed, or stopped). */
   function notReadyResult() {
-    return bootError
-      ? { textResultForLlm: `agent-relay failed to start: ${bootError}`, resultType: "failure" }
-      : {
-          // Says how long, because "in a moment" invites an immediate retry that fails
-          // the same way. Bringing a cross-machine transport up means minting a token,
-          // opening TLS, migrating and registering — tens of seconds, not an instant.
-          textResultForLlm:
-            "agent-relay is still connecting. A cross-machine transport can take " +
-            "20 seconds or so to come up; a local one is near-instant. Retry after a " +
-            "short wait, and if it keeps saying this, check the diagnostic log.",
-          resultType: "failure",
-        };
+    if (stopRequested) {
+      return { textResultForLlm: "agent-relay has shut down.", resultType: "failure" };
+    }
+    if (bootError) {
+      return { textResultForLlm: `agent-relay failed to start: ${bootError}`, resultType: "failure" };
+    }
+    return {
+      // Says how long, because "in a moment" invites an immediate retry that fails
+      // the same way. Bringing a cross-machine transport up means minting a token,
+      // opening TLS, migrating and registering — tens of seconds, not an instant.
+      textResultForLlm:
+        "agent-relay is still connecting. Remote authorization can take more than " +
+        "a minute. Wait for the connection confirmation before retrying; if it " +
+        "does not arrive, check the diagnostic log.",
+      resultType: "failure",
+    };
   }
 
   const coreTools = [
@@ -167,19 +188,26 @@ export function createExtensionRuntime({
       },
       handler: async (args) => {
         if (!ready) return notReadyResult();
-        const res = await relay.sendMessage({
-          to: args.to,
-          content: args.content,
-          inReplyTo: args.in_reply_to,
-        });
-        return res.ok
-          ? {
-              textResultForLlm:
-                `Message sent to "${args.to}" (id: ${res.id}). ` +
-                `Any reply will arrive automatically as a new turn — do not poll.`,
-              resultType: "success",
-            }
-          : { textResultForLlm: `Could not send message: ${res.error}`, resultType: "failure" };
+        try {
+          const res = await relay.sendMessage({
+            to: args.to,
+            content: args.content,
+            inReplyTo: args.in_reply_to,
+          });
+          return res.ok
+            ? {
+                textResultForLlm:
+                  `Message sent to "${args.to}" (id: ${res.id}). ` +
+                  `Any reply will arrive automatically as a new turn — do not poll.`,
+                resultType: "success",
+              }
+            : { textResultForLlm: `Could not send message: ${res.error}`, resultType: "failure" };
+        } catch (err) {
+          return {
+            textResultForLlm: `Could not send message: ${errorMessage(err)}`,
+            resultType: "failure",
+          };
+        }
       },
     },
     {
@@ -188,18 +216,25 @@ export function createExtensionRuntime({
       parameters: { type: "object", properties: {} },
       handler: async () => {
         if (!ready) return notReadyResult();
-        const agents = await relay.listAgents();
-        if (agents.length === 0) {
+        try {
+          const agents = await relay.listAgents();
+          if (agents.length === 0) {
+            return {
+              textResultForLlm: "No agent-relay peers are currently registered.",
+              resultType: "success",
+            };
+          }
+          const lines = formatRoster(agents);
           return {
-            textResultForLlm: "No agent-relay peers are currently registered.",
+            textResultForLlm: `Reachable agent-relay sessions:\n${lines}`,
             resultType: "success",
           };
+        } catch (err) {
+          return {
+            textResultForLlm: `Could not list agent-relay sessions: ${errorMessage(err)}`,
+            resultType: "failure",
+          };
         }
-        const lines = formatRoster(agents);
-        return {
-          textResultForLlm: `Reachable agent-relay sessions:\n${lines}`,
-          resultType: "success",
-        };
       },
     },
   ];
@@ -226,23 +261,72 @@ export function createExtensionRuntime({
     },
   };
 
-  /** Deregister presence then stop the transport. Idempotent. */
-  async function shutdown() {
-    if (cleanedUp) return;
-    cleanedUp = true;
+  function clearRegisteredName() {
+    const publisher = namePublisher;
+    namePublisher = null;
     try {
-      if (transport && self) await transport.deregister(self);
+      publisher?.close();
+    } catch (err) {
+      relayLog(`agent-relay: could not clear registered statusline name: ${errorMessage(err)}`, {
+        level: "warning",
+      });
+    }
+  }
+
+  function publishRegisteredName(identity) {
+    if (stopRequested) return;
+    try {
+      namePublisher?.publish(identity.name);
+    } catch (err) {
+      relayLog(`agent-relay: could not publish registered statusline name: ${errorMessage(err)}`, {
+        level: "warning",
+      });
+    }
+  }
+
+  async function runTeardown() {
+    clearRegisteredName();
+    try {
+      if (transport && self && !deregisteredSelf) {
+        deregisteredSelf = true;
+        await transport.deregister(self);
+      }
     } catch {
       /* best-effort */
     }
     try {
-      if (relay) await relay.stop();
+      const target = relay ?? transport;
+      if (target && target !== stoppedTarget) {
+        stoppedTarget = target;
+        await target.stop?.();
+      }
+    } catch {
+      /* best-effort */
+    }
+    try {
+      if (credentials && !closedCredentials) {
+        closedCredentials = true;
+        await credentials.close?.();
+      }
     } catch {
       /* best-effort */
     }
   }
 
+  function teardown() {
+    pendingShutdown = (pendingShutdown ?? Promise.resolve()).then(runTeardown);
+    return pendingShutdown;
+  }
+
+  /** Deregister presence then stop the transport. Coalesced and idempotent. */
+  async function shutdown() {
+    stopRequested = true;
+    ready = false;
+    return teardown();
+  }
+
   async function start() {
+    if (stopRequested) return;
     // Resolve the canonical data dir first (pure but can throw on an odd HOME).
     // Needed by plugins, and it does not depend on the session.
     let dataDir = null;
@@ -277,7 +361,14 @@ export function createExtensionRuntime({
       // A bad plugin is terminal for the relay but NOT for the join: we still
       // register core's tools below so the failure is reportable through them.
       // `err` is not necessarily an Error — a plugin factory may throw anything.
-      bootError = (err && err.message) || String(err);
+      bootError = errorMessage(err);
+    }
+
+    transport = config?.transport ?? null;
+    credentials = config?.credentials ?? null;
+    if (stopRequested) {
+      await shutdown();
+      return;
     }
 
     loadedPlugins = config?.plugins ?? [];
@@ -286,43 +377,51 @@ export function createExtensionRuntime({
       ...guardPluginTools(loadedPlugins, pluginFailures, () => (ready ? null : notReadyResult())),
     ];
 
-    session = await joinSession({ tools, hooks });
-
-    // Per-session tag for the rolling log, so lines from concurrent sessions sharing the
-    // file are correlatable. Two parts: (1) the friendly alias — computed with the SAME
-    // precedence as the statusline's resolveName (AGENT_RELAY_NAME override, else the
-    // deterministic aliasFor(sessionId)), so a log line matches the [alias] under the
-    // prompt; this is deliberately the statusline preview, NOT the post-registration name
-    // (which the registry may bump on a local collision) — keeping log↔statusline parity.
-    // (2) the first 8 chars of the session id — the AUTHORITATIVE key, since aliases can
-    // collide; the id8 always disambiguates. e.g. "[loon 0c854195]".
-    const sessionId = String(session.sessionId ?? "");
-    const sessionTag = `${env.AGENT_RELAY_NAME || aliasFor(sessionId)} ${sessionId.slice(0, 8)}`.trim();
-
-    // A rolling on-disk log in the canonical data dir, so diagnostics survive after the
-    // live session timeline scrolls away — and exist even when no session is watching.
-    // Best-effort: created defensively, and the logger itself never throws.
-    let fileLog = () => {};
-    if (dataDir) {
-      try {
-        fileLog = createRollingFileLog({ dir: join(dataDir, "logs"), tag: sessionTag });
-      } catch {
-        /* logger construction failed → degrade to timeline-only logging */
-      }
+    try {
+      session = await joinSession({ tools, hooks });
+    } catch (err) {
+      await shutdown();
+      throw err;
+    }
+    if (stopRequested) {
+      await shutdown();
+      return;
     }
 
-    // Diagnostics are durable in the rolling FILE log; only a curated few also surface in
-    // the live terminal (the "connected" line, startup connect warnings, and errors) so
-    // the session isn't cluttered with technical detail — see createRelayLog. `booting`
-    // gates the startup-warning window: warnings surface while booting, file-only after.
+    // Until registration completes only the session id is known. Afterwards the
+    // log uses the same authoritative name as the briefing and statusline.
+    const sessionId = String(session.sessionId ?? "");
+    const sessionTag = () => `${self?.name ?? ""} ${sessionId.slice(0, 8)}`.trim();
+
     let booting = true;
-    const relayLog = createRelayLog({
-      sessionLog: (msg, opts) => session.log?.(msg, opts),
-      fileLog,
-      isBooting: () => booting,
-    });
+    let fileLog = () => {};
+    let relayLogReady = false;
 
     try {
+      // A rolling on-disk log in the canonical data dir, so diagnostics survive after the
+      // live session timeline scrolls away — and exist even when no session is watching.
+      // Best-effort: created defensively, and the logger itself never throws.
+      if (dataDir) {
+        try {
+          fileLog = await createRollingFileLog({ dir: join(dataDir, "logs"), tag: sessionTag });
+        } catch {
+          /* logger construction failed → degrade to timeline-only logging */
+        }
+      }
+      if (stopRequested) return;
+
+      // Diagnostics are durable in the rolling FILE log; only a curated few also surface in
+      // the live terminal (the "connected" line, startup connect warnings, and errors) so
+      // the session isn't cluttered with technical detail — see createRelayLog. `booting`
+      // gates the startup-warning window: warnings surface while booting, file-only after.
+      relayLog = await createRelayLog({
+        sessionLog: (msg, opts) => session.log?.(msg, opts),
+        fileLog,
+        isBooting: () => booting,
+      });
+      relayLogReady = true;
+      if (stopRequested) return;
+
       // One boot line establishes the per-session context every later line is read against:
       // where this session's data + logs live. Without it, a shared log can't be correlated
       // to a session.
@@ -334,10 +433,26 @@ export function createExtensionRuntime({
       for (const [message, opts] of buffered.splice(0)) relayLog(message, opts);
       logSink = relayLog;
 
+      if (dataDir && !stopRequested) {
+        try {
+          namePublisher = await createRegisteredNamePublisher({
+            dir: dataDir,
+            sessionId,
+            isStopped: () => stopRequested,
+          });
+        } catch (err) {
+          relayLog(`agent-relay: could not initialize registered statusline name: ${errorMessage(err)}`, {
+            level: "warning",
+          });
+        }
+      }
+      if (stopRequested) return;
+
       // Guard on the actual invariant. `bootError` is a message, and a plugin can
       // throw something without one — testing it instead of `config` would let boot
       // continue and replace the plugin's error with a null dereference.
       if (!config) {
+        clearRegisteredName();
         relayLog(`agent-relay failed to start: ${bootError}`, { level: "error" });
         return;
       }
@@ -350,23 +465,40 @@ export function createExtensionRuntime({
       // silently, or the process exited first. With it, a log that stops here says
       // exactly which.
       relayLog(`connecting via ${config.remote ? "remote" : "local"} transport…`);
-      const started = await startRelaySession({ session, config, log: relayLog });
+      let registrationNotified = false;
+      const started = await startRelaySession({
+        session,
+        config,
+        log: relayLog,
+        onRegistered: (identity) => {
+          registrationNotified = true;
+          publishRegisteredName(identity);
+        },
+        isStopped: () => stopRequested,
+      });
       relay = started.relay;
       self = started.self;
       transport = started.transport;
+      if (stopRequested) return;
+      // Fallback for mocked/legacy startRelaySession wrappers that did not invoke onRegistered.
+      if (!registrationNotified) publishRegisteredName(self);
       // File-only registration detail (id/name) for the log; the human-facing
       // confirmation is the single terminal line below.
       relayLog(`registered id=${String(self.id ?? "").slice(0, 8)} name=${self.name}`);
       // Plugins act on the mesh for the first time here — after registration, before
       // the session is announced as ready. A plugin that throws is contained: its own
       // tools report the failure, everything else carries on.
+      const { activatePlugins } = await import("./bootstrap.mjs");
+      if (stopRequested) return;
       await activatePlugins({
         plugins: config.plugins ?? [],
         relay: pluginRelayFacade(relay),
         self,
         failures: pluginFailures,
         log: relayLog,
+        isStopped: () => stopRequested,
       });
+      if (stopRequested) return;
       // The ONE line the user sees in the terminal on a successful join (🌐 = the
       // agent-mesh heritage icon). `config.remote` is true when a plugin supplied the
       // transport, false on the local default.
@@ -381,13 +513,21 @@ export function createExtensionRuntime({
       // Any boot failure (a transport that couldn't come up) marks the relay INACTIVE
       // for this session - no silent fallback to a different mesh.
       ready = false;
-      bootError = (err && err.message) || String(err);
-      relayLog(`agent-relay failed to start: ${bootError}`, { level: "error" });
+      bootError = errorMessage(err);
+      await teardown();
+      if (!stopRequested) {
+        const failureLine = `agent-relay failed to start: ${bootError}`;
+        if (relayLogReady) {
+          relayLog(failureLine, { level: "error" });
+        } else {
+          try { fileLog(failureLine, { level: "error" }); } catch { /* best-effort */ }
+          try { Promise.resolve(session.log?.(failureLine, { level: "error" })).catch(() => {}); } catch { /* best-effort */ }
+        }
+      }
     } finally {
       // If a teardown was requested while we were booting, honor it now — including
       // when boot failed, since a transport may have half-opened before throwing.
-      if (cleanedUp) {
-        cleanedUp = false;
+      if (stopRequested) {
         await shutdown();
       }
       // Startup window closed: from here on, only errors (not warnings) surface inline.
