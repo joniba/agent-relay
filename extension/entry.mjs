@@ -22,6 +22,7 @@
 // the same fail-loud-but-visible contract the entry had before the reorder.
 
 import { formatRoster } from "./roster.mjs";
+import { awaitWithTimeout } from "./await-with-timeout.mjs";
 import { join } from "node:path";
 
 /**
@@ -93,6 +94,7 @@ function guardPluginTools(plugins, failures, relayUnusable) {
  * @param {(opts: object) => Function|Promise<Function>} deps.createRelayLog
  * @param {(opts: object) => { publish: Function, close: Function }|Promise<{ publish: Function, close: Function }>} deps.createRegisteredNamePublisher
  * @param {NodeJS.ProcessEnv} [deps.env]
+ * @param {number} [deps.deregisterTimeoutMs]  Max ms teardown waits for best-effort deregister (default 5000).
  * @returns {{ start: () => Promise<void>, shutdown: () => Promise<void>, state: () => object }}
  */
 export function createExtensionRuntime({
@@ -104,6 +106,7 @@ export function createExtensionRuntime({
   createRelayLog,
   createRegisteredNamePublisher,
   env = process.env,
+  deregisterTimeoutMs = 5_000,
 }) {
   let relay = null;
   let self = null;
@@ -289,7 +292,10 @@ export function createExtensionRuntime({
     try {
       if (transport && self && !deregisteredSelf) {
         deregisteredSelf = true;
-        await transport.deregister(self);
+        await awaitWithTimeout(
+          Promise.resolve().then(() => transport.deregister(self)),
+          deregisterTimeoutMs,
+        );
       }
     } catch {
       /* best-effort */
@@ -306,7 +312,10 @@ export function createExtensionRuntime({
     try {
       if (credentials && !closedCredentials) {
         closedCredentials = true;
-        await credentials.close?.();
+        await awaitWithTimeout(
+          Promise.resolve().then(() => credentials.close?.()),
+          deregisterTimeoutMs,
+        );
       }
     } catch {
       /* best-effort */
@@ -475,6 +484,7 @@ export function createExtensionRuntime({
           publishRegisteredName(identity);
         },
         isStopped: () => stopRequested,
+        deregisterTimeoutMs,
       });
       relay = started.relay;
       self = started.self;

@@ -267,3 +267,53 @@ test("activatePlugins stops before invoking remaining plugins when isStopped tur
   });
   assert.deepEqual(ran, ["first"]);
 });
+
+test("frozen fixed-alias identity succeeds without throwing on unchanged name", async () => {
+  const t = fakeTransport();
+  const seen = [];
+  const config = {
+    ...configFor(t),
+    identity: {
+      async resolve(session) {
+        return Object.freeze({ id: session.sessionId, name: "fixed-alias" });
+      },
+    },
+  };
+  const started = await startRelaySession({
+    session: fakeSession(),
+    config,
+    onRegistered: (id) => seen.push(id.name),
+    log() {},
+  });
+  assert.equal(started.self.name, "fixed-alias");
+  assert.deepEqual(seen, ["fixed-alias"]);
+});
+
+test("error during startReceiving after register deregisters and stops transport", async () => {
+  const t = fakeTransport();
+  let deregistered = 0;
+  t.deregister = async () => { deregistered += 1; };
+  t.startReceiving = () => { throw new Error("receiver boom"); };
+  await assert.rejects(
+    () => startRelaySession({ session: fakeSession(), config: configFor(t), log() {} }),
+    /receiver boom/,
+  );
+  assert.equal(deregistered, 1);
+  assert.equal(t.calls.stopped, 1);
+});
+
+test("stalled deregister during post-register failure respects deregisterTimeoutMs and still stops transport", async () => {
+  const t = fakeTransport();
+  t.deregister = () => new Promise(() => {});
+  t.startReceiving = () => { throw new Error("receiver boom"); };
+  await assert.rejects(
+    () => startRelaySession({
+      session: fakeSession(),
+      config: configFor(t),
+      log() {},
+      deregisterTimeoutMs: 20,
+    }),
+    /receiver boom/,
+  );
+  assert.equal(t.calls.stopped, 1);
+});
