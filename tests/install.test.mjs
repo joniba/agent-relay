@@ -1,12 +1,26 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const installer = fileURLToPath(new URL("../scripts/install.mjs", import.meta.url));
+
+test("an installer without the source tree can still run maintenance commands", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "relay-standalone-install-"));
+  t.after(() => rmSync(home, { recursive: true }));
+  const standalone = join(home, "scripts", "install.mjs");
+  mkdirSync(dirname(standalone), { recursive: true });
+  copyFileSync(installer, standalone);
+  const result = spawnSync(process.execPath, [standalone, "--uninstall"], {
+    encoding: "utf8", env: { ...process.env, COPILOT_HOME: home }, timeout: 15_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Nothing installed/);
+});
 
 test("Windows core upgrades retry transient rename errors and preserve the old file on persistent contention", {
   skip: process.platform !== "win32",

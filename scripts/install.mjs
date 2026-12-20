@@ -32,7 +32,6 @@ import { join, dirname, basename, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir, tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
-import { renameWithRetrySync } from "../extension/storage/atomic-rename.mjs";
 
 const argv = process.argv.slice(2);
 const NO_STATUSLINE = argv.includes("--no-statusline");
@@ -128,7 +127,7 @@ const renameHelperSource = join(source, renameHelper);
 // the (now-inert) `.env` — core no longer loads a .env, it reads process.env directly.
 const SKIP = (name) => name === ".env" || /\.db($|-)/.test(name);
 
-function copyFileAtomic(src, dst) {
+function copyFileAtomic(src, dst, renameWithRetrySync) {
   const tmp = `${dst}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
   copyFileSync(src, tmp);
   try {
@@ -144,26 +143,27 @@ function copyFileAtomic(src, dst) {
   }
 }
 
-function copyDir(srcDir, dstDir) {
+function copyDir(srcDir, dstDir, renameWithRetrySync) {
   mkdirSync(dstDir, { recursive: true });
   for (const e of readdirSync(srcDir, { withFileTypes: true })) {
     if (SKIP(e.name)) continue;
     const s = join(srcDir, e.name);
     if (s === renameHelperSource) continue;
     const d = join(dstDir, e.name);
-    if (e.isDirectory()) copyDir(s, d);
-    else if (e.isFile()) copyFileAtomic(s, d);
+    if (e.isDirectory()) copyDir(s, d, renameWithRetrySync);
+    else if (e.isFile()) copyFileAtomic(s, d, renameWithRetrySync);
   }
 }
 
 /** Install (or refresh) core from this package's `extension/` into <dest>. Idempotent and
  *  non-purging: it overwrites code in place but PRESERVES installed plugins (`plugins/<name>/`),
  *  the SQLite store (`*.db*`), and local config — safe to re-run while sessions are open. */
-function installCore() {
+async function installCore() {
   const entry = join(source, "extension.mjs");
   if (!existsSync(entry)) {
     die(`Cannot find the extension entry at '${entry}'. Run this from a clone of agent-relay (or via npx github:joniba/agent-relay).`);
   }
+  const { renameWithRetrySync } = await import("../extension/storage/atomic-rename.mjs");
   // Node >= 22.5 (required at runtime for node:sqlite).
   const [maj, min] = process.versions.node.split(".").map(Number);
   if (maj > 22 || (maj === 22 && min >= 5)) ok(`Node ${process.versions.node} (ok)`);
@@ -171,8 +171,8 @@ function installCore() {
 
   // Install the new dependency before replacing files an open terminal can read.
   mkdirSync(dirname(join(dest, renameHelper)), { recursive: true });
-  copyFileAtomic(renameHelperSource, join(dest, renameHelper));
-  copyDir(source, dest);
+  copyFileAtomic(renameHelperSource, join(dest, renameHelper), renameWithRetrySync);
+  copyDir(source, dest, renameWithRetrySync);
   if (!existsSync(join(dest, "extension.mjs"))) {
     die(`Install verification failed: '${join(dest, "extension.mjs")}' is missing.`);
   }
@@ -356,7 +356,7 @@ if (ADD_PLUGIN) {
     info(`agent-relay core already installed at ${dest} — leaving it as-is (run the bare installer to upgrade core).`);
   } else {
     info(`agent-relay core isn't installed yet — installing it first...`);
-    installCore();
+    await installCore();
   }
   addPlugin(ADD_PLUGIN, REF);
   if (!QUIET) {
@@ -369,7 +369,7 @@ under ${join(dest, "plugins")}).`);
   }
 } else {
   // Default path: install (or refresh) core.
-  installCore();
+  await installCore();
   if (!QUIET) {
     const nameHint = process.platform === "win32"
       ? `$env:AGENT_RELAY_NAME = "alice"   # PowerShell  (cmd.exe: set AGENT_RELAY_NAME=alice)`

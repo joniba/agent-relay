@@ -107,6 +107,25 @@ test("a Windows sharing error at startup or name change does not lose the regist
   assert.ok(readdirSync(join(f.dir, "registered-names")).every((name) => !name.endsWith(".tmp")));
 });
 
+test("a Windows retry does not reclaim the pointer after a newer publisher took ownership", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const f = fixture(t);
+  const sessionId = "sess-1";
+  f.publisher(sessionId).publish("rick");
+  assert.throws(() => f.publisher(sessionId, {
+    fs: {
+      ...fs,
+      renameSync: () => {
+        f.publisher(sessionId).publish("liam");
+        throw Object.assign(new Error("file busy"), { code: "EPERM" });
+      },
+    },
+  }), /statusline owner changed/);
+  assert.equal(resolveName(sessionId, f.env), "liam");
+  assert.ok(readdirSync(join(f.dir, "registered-names")).every((name) => !name.endsWith(".tmp")));
+});
+
 test("publishing does not schedule background refreshes or rewrite unchanged names", (t) => {
   const f = fixture(t);
   t.mock.method(globalThis, "setInterval", () => { throw new Error("unexpected background timer"); });

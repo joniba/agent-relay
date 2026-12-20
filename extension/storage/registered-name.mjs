@@ -17,11 +17,14 @@ function removeFile(fs, path) {
   }
 }
 
-function writeAtomic(fs, path, value) {
+function writeAtomic(fs, path, value, beforeRename) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
-    renameWithRetrySync(() => fs.renameSync(temporary, path));
+    renameWithRetrySync(() => {
+      beforeRename?.();
+      fs.renameSync(temporary, path);
+    });
   } catch (err) {
     try {
       removeFile(fs, temporary);
@@ -29,6 +32,15 @@ function writeAtomic(fs, path, value) {
       // Never mask the primary write/rename failure with a cleanup error.
     }
     throw err;
+  }
+}
+
+function readPointer(fs, path) {
+  try {
+    return fs.readFileSync(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
   }
 }
 
@@ -52,7 +64,15 @@ export function createRegisteredNamePublisher({ dir, sessionId, deps = {}, isSto
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   // Pointing to this runtime's absent snapshot hides the previous run's name
   // while connecting without pre-creating a file that initial publish must overwrite.
-  writeAtomic(fs, pointer, owner);
+  let observedPointer;
+  writeAtomic(fs, pointer, owner, () => {
+    const current = readPointer(fs, pointer);
+    // Do not reclaim a pointer visibly superseded while a sharing retry waited.
+    if (observedPointer !== undefined && observedPointer !== current) {
+      throw new Error("statusline owner changed while claiming registration");
+    }
+    observedPointer = current;
+  });
   let closed = false;
   let publishedName = null;
 
