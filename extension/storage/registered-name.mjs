@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { renameWithRetrySync } from "./atomic-rename.mjs";
 
 const defaultFs = { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync };
 
@@ -20,7 +21,7 @@ function writeAtomic(fs, path, value) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
-    fs.renameSync(temporary, path);
+    renameWithRetrySync(() => fs.renameSync(temporary, path));
   } catch (err) {
     try {
       removeFile(fs, temporary);

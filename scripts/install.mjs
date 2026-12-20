@@ -32,6 +32,7 @@ import { join, dirname, basename, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir, tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
+import { renameWithRetrySync } from "../extension/storage/atomic-rename.mjs";
 
 const argv = process.argv.slice(2);
 const NO_STATUSLINE = argv.includes("--no-statusline");
@@ -119,6 +120,8 @@ function purgeState() {
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(scriptDir);
 const source = join(repoRoot, "extension");
+const renameHelper = join("storage", "atomic-rename.mjs");
+const renameHelperSource = join(source, renameHelper);
 
 // --- Install: non-purging atomic delta-copy ----------------------------------
 // Skip source artifacts that are state/config, never code: a stray dev SQLite store and
@@ -129,10 +132,15 @@ function copyFileAtomic(src, dst) {
   const tmp = `${dst}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
   copyFileSync(src, tmp);
   try {
-    renameSync(tmp, dst); // atomic replace — a half-written file is never observed
+    renameWithRetrySync(() => renameSync(tmp, dst));
   } catch (e) {
-    rmSync(tmp, { force: true });
-    throw new Error(`could not write '${dst}': ${e.message}. If a running session holds it open, close it and re-run.`);
+    const message = `could not write '${dst}': ${e.message}. If a running session holds it open, close it and re-run.`;
+    try {
+      rmSync(tmp, { force: true });
+    } catch (cleanupError) {
+      throw new AggregateError([e, cleanupError], `${message} Could not remove '${tmp}': ${cleanupError.message}`);
+    }
+    throw new Error(message, { cause: e });
   }
 }
 
@@ -141,6 +149,7 @@ function copyDir(srcDir, dstDir) {
   for (const e of readdirSync(srcDir, { withFileTypes: true })) {
     if (SKIP(e.name)) continue;
     const s = join(srcDir, e.name);
+    if (s === renameHelperSource) continue;
     const d = join(dstDir, e.name);
     if (e.isDirectory()) copyDir(s, d);
     else if (e.isFile()) copyFileAtomic(s, d);
@@ -160,7 +169,9 @@ function installCore() {
   if (maj > 22 || (maj === 22 && min >= 5)) ok(`Node ${process.versions.node} (ok)`);
   else warn(`Node ${process.versions.node} found, but agent-relay needs >= 22.5.0 (node:sqlite). The extension will fail to load until you upgrade.`);
 
-  mkdirSync(dirname(dest), { recursive: true });
+  // Install the new dependency before replacing files an open terminal can read.
+  mkdirSync(dirname(join(dest, renameHelper)), { recursive: true });
+  copyFileAtomic(renameHelperSource, join(dest, renameHelper));
   copyDir(source, dest);
   if (!existsSync(join(dest, "extension.mjs"))) {
     die(`Install verification failed: '${join(dest, "extension.mjs")}' is missing.`);

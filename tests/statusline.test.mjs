@@ -80,6 +80,33 @@ test("a reconnect hides the old name, then publishes the new registration", (t) 
   assert.throws(() => current.publish("rick"), /closed/);
 });
 
+test("a Windows sharing error at startup or name change does not lose the registration display", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const f = fixture(t);
+  const previous = f.publisher("sess-1");
+  previous.publish("rick");
+  let blocked = true;
+  const current = f.publisher("sess-1", {
+    fs: {
+      ...fs,
+      renameSync: (...args) => {
+        if (blocked) {
+          blocked = false;
+          throw Object.assign(new Error("file busy"), { code: "EPERM" });
+        }
+        fs.renameSync(...args);
+      },
+    },
+  });
+  assert.equal(resolveName("sess-1", f.env), null);
+  current.publish("liam");
+  blocked = true;
+  current.publish("rose");
+  assert.equal(resolveName("sess-1", f.env), "rose");
+  assert.ok(readdirSync(join(f.dir, "registered-names")).every((name) => !name.endsWith(".tmp")));
+});
+
 test("publishing does not schedule background refreshes or rewrite unchanged names", (t) => {
   const f = fixture(t);
   t.mock.method(globalThis, "setInterval", () => { throw new Error("unexpected background timer"); });
