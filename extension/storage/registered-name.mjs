@@ -17,14 +17,11 @@ function removeFile(fs, path) {
   }
 }
 
-function writeAtomic(fs, path, value, beforeRename) {
+function writeAtomic(fs, path, value, beforeRetry) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
-    renameWithRetrySync(() => {
-      beforeRename?.();
-      fs.renameSync(temporary, path);
-    });
+    renameWithRetrySync(() => fs.renameSync(temporary, path), { beforeRetry });
   } catch (err) {
     try {
       removeFile(fs, temporary);
@@ -42,6 +39,23 @@ function readPointer(fs, path) {
     if (error.code === "ENOENT") return null;
     throw error;
   }
+}
+
+function pointerRetryGuard(fs, pointer) {
+  let observed;
+  try {
+    observed = readPointer(fs, pointer);
+  } catch (readError) {
+    // Let the first rename run as before, but don't retry without a baseline.
+    return (renameError) => {
+      throw new AggregateError([renameError, readError], "statusline owner could not be verified for retry");
+    };
+  }
+  return () => {
+    if (readPointer(fs, pointer) !== observed) {
+      throw new Error("statusline owner changed while claiming registration");
+    }
+  };
 }
 
 /**
@@ -64,15 +78,8 @@ export function createRegisteredNamePublisher({ dir, sessionId, deps = {}, isSto
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   // Pointing to this runtime's absent snapshot hides the previous run's name
   // while connecting without pre-creating a file that initial publish must overwrite.
-  let observedPointer;
-  writeAtomic(fs, pointer, owner, () => {
-    const current = readPointer(fs, pointer);
-    // Do not reclaim a pointer visibly superseded while a sharing retry waited.
-    if (observedPointer !== undefined && observedPointer !== current) {
-      throw new Error("statusline owner changed while claiming registration");
-    }
-    observedPointer = current;
-  });
+  const guard = process.platform === "win32" ? pointerRetryGuard(fs, pointer) : undefined;
+  writeAtomic(fs, pointer, owner, guard);
   let closed = false;
   let publishedName = null;
 

@@ -5,7 +5,7 @@ function sleepSync(ms) {
 }
 
 /** Briefly retry Windows sharing failures without releasing the staged file. */
-export function renameWithRetrySync(rename, { platform = process.platform, sleep = sleepSync } = {}) {
+export function renameWithRetrySync(rename, { platform = process.platform, sleep = sleepSync, beforeRetry } = {}) {
   for (let attempt = 0; ; attempt++) {
     try {
       rename();
@@ -17,6 +17,7 @@ export function renameWithRetrySync(rename, { platform = process.platform, sleep
         throw error;
       }
       sleep(delay);
+      beforeRetry?.(error);
     }
   }
 }
