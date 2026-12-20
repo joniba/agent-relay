@@ -80,6 +80,71 @@ test("a reconnect hides the old name, then publishes the new registration", (t) 
   assert.throws(() => current.publish("rick"), /closed/);
 });
 
+test("a Windows sharing error at startup or name change does not lose the registration display", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const f = fixture(t);
+  const previous = f.publisher("sess-1");
+  previous.publish("rick");
+  let blocked = true;
+  const current = f.publisher("sess-1", {
+    fs: {
+      ...fs,
+      renameSync: (...args) => {
+        if (blocked) {
+          blocked = false;
+          throw Object.assign(new Error("file busy"), { code: "EPERM" });
+        }
+        fs.renameSync(...args);
+      },
+    },
+  });
+  assert.equal(resolveName("sess-1", f.env), null);
+  current.publish("liam");
+  blocked = true;
+  current.publish("rose");
+  assert.equal(resolveName("sess-1", f.env), "rose");
+  assert.ok(readdirSync(join(f.dir, "registered-names")).every((name) => !name.endsWith(".tmp")));
+});
+
+test("a Windows retry does not reclaim the pointer after a newer publisher took ownership", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const f = fixture(t);
+  const sessionId = "sess-1";
+  f.publisher(sessionId).publish("rick");
+  assert.throws(() => f.publisher(sessionId, {
+    fs: {
+      ...fs,
+      renameSync: () => {
+        f.publisher(sessionId).publish("liam");
+        throw Object.assign(new Error("file busy"), { code: "EPERM" });
+      },
+    },
+  }), /statusline owner changed/);
+  assert.equal(resolveName(sessionId, f.env), "liam");
+  assert.ok(readdirSync(join(f.dir, "registered-names")).every((name) => !name.endsWith(".tmp")));
+});
+
+test("a Windows rename failure does not retry against an owner it could not read", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const f = fixture(t);
+  const sessionId = "sess-1";
+  f.publisher(sessionId).publish("rick");
+  let attempts = 0;
+  const busy = Object.assign(new Error("file busy"), { code: "EBUSY" });
+  assert.throws(() => f.publisher(sessionId, {
+    fs: {
+      ...fs,
+      readFileSync: () => { throw busy; },
+      renameSync: () => { attempts++; throw busy; },
+    },
+  }), /statusline owner could not be verified for retry/);
+  assert.equal(attempts, 1, "an unreadable baseline must not be recaptured after waiting");
+  assert.equal(resolveName(sessionId, f.env), "rick");
+});
+
 test("publishing does not schedule background refreshes or rewrite unchanged names", (t) => {
   const f = fixture(t);
   t.mock.method(globalThis, "setInterval", () => { throw new Error("unexpected background timer"); });
