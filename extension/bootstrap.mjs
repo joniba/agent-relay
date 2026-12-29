@@ -90,6 +90,7 @@ export async function startRelaySession({
   const self = config.remote || identityProposal || onIdentityResolved || Object.isFrozen(proposal)
     ? copyProposal(proposal) : proposal;
   onIdentityResolved?.(identityProposal ?? copyProposal(self));
+  abortIfStopped();
   let notifiedInitial = false;
   const notifyRegistered = (identity) => {
     if (isStopped()) return;
