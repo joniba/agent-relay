@@ -839,6 +839,25 @@ test("the first remote registration can resolve a collision on a frozen identity
   await runtime.shutdown();
 });
 
+test("older remote plugins retain reload guidance without running another startup", async () => {
+  let attempts = 0;
+  const h = harness({
+    config: { remote: true },
+    deps: { startRelaySession: async () => {
+      attempts++;
+      throw Object.assign(new Error("lookup failed"), { code: "ENOTFOUND" });
+    } },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  const result = await h.joined[0].tools[1].handler({});
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm, /lookup failed.*Reload extensions/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 1);
+  await runtime.shutdown();
+});
+
 test("a stopped helper can retry on demand but a subsequent sign-in failure stays actionable", async () => {
   let attempts = 0;
   const h = harness({
@@ -890,6 +909,55 @@ test("deferred startup respects the provider delay and shutdown cancels pending 
   assert.match((await list.handler({})).textResultForLlm, /shut down/);
   assert.equal(attempts, 2);
   assert.deepEqual(h.names, []);
+});
+
+test("a failed stop or credential cleanup prevents replacing the previous connection", async () => {
+  for (const phase of ["stop", "close", "stall"]) {
+    let attempts = 0;
+    const h = harness({
+      config: {
+        remote: true, createTransport: () => ({}), createCredentials: () => ({}),
+        transport: { async stop() { if (phase === "stop") throw new Error("cleanup failed"); } },
+        credentials: { async close() {
+          if (phase === "close") throw new Error("cleanup failed");
+          if (phase === "stall") await new Promise(() => {});
+        } },
+      },
+      deps: { deregisterTimeoutMs: 10, startRelaySession: async () => {
+        attempts++;
+        throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+      } },
+    });
+    const runtime = createExtensionRuntime(h.deps);
+    await runtime.start();
+    const res = await h.joined[0].tools[1].handler({});
+    assert.match(res.textResultForLlm, /Cleanup was incomplete/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 1);
+    await runtime.shutdown();
+  }
+});
+
+test("unreadable plugin failures during deferred recovery retire the attempt", async () => {
+  let stops = 0;
+  let calls = 0;
+  const h = harness({
+    config: {
+      remote: true, createTransport: () => ({ stop: () => { stops++; } }), createCredentials: () => ({}),
+    },
+    deps: { startRelaySession: async () => {
+      if (++calls === 1) throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+      throw { get message() { throw new Error("invalid diagnostic"); } };
+    } },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  const list = h.joined[0].tools[1];
+  assert.match((await list.handler({})).textResultForLlm, /Connection timed out/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match((await list.handler({})).textResultForLlm, /unreadable startup error/);
+  assert.equal(stops, 1);
+  await runtime.shutdown();
 });
 
 test("shutdown before recovery dispatch leaves stopped resources alone", async () => {

@@ -65,8 +65,10 @@ export async function createConfig({ env = process.env, dataDir, log = () => {},
       ? {
           transport: createTransport(),
           credentials: registry.credentials ?? createNoneCredentials(),
-          createTransport,
-          createCredentials: registry.createCredentials ?? createNoneCredentials,
+          ...(registry.supportsExplicitRecovery ? {
+            createTransport,
+            createCredentials: registry.createCredentials ?? createNoneCredentials,
+          } : {}),
         }
       : await localSlice(env)),
   };

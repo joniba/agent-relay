@@ -200,6 +200,26 @@ test("initial credentials are created once; recovery uses the selected factory a
   assert.throws(() => reg.createCredentials({ recovery: true }), /credentials provider has no get/);
 });
 
+test("only the selected transport and credential pair can opt into bounded recovery", async () => {
+  const credentials = () => ({ get: async () => null });
+  const transport = { create: () => ({}), supportsExplicitRecovery: true };
+  const importer = fakeImporter({
+    "old.mjs": mod(() => ({ transport: { create: transport.create }, credentials })),
+    "new.mjs": mod(() => ({ transport, credentials })),
+    "auth.mjs": mod(() => ({ credentials })),
+    "transport.mjs": mod(() => ({ transport })),
+    "tool.mjs": mod(() => ({ briefing: "info" })),
+  });
+  for (const [plugins, expected] of [
+    ["old", false], ["new", true], ["new,old", false], ["new,auth", false],
+    ["auth,transport", false], ["transport", true], ["old,new,tool", true],
+  ]) {
+    const entries = plugins.split(",").map(name => `/p/${name}.mjs`).join(",");
+    const registry = await loadPlugins({ env: { AGENT_RELAY_PLUGINS: entries } }, { importer, ...noScan });
+    assert.equal(registry.supportsExplicitRecovery, expected, plugins);
+  }
+});
+
 test("nothing configured -> empty registry", async () => {
   const reg = await loadPlugins({ env: {}, dataDir: null }, { importer: fakeImporter({}), ...noScan });
   assert.deepEqual(reg.interceptors, []);

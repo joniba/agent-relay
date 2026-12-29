@@ -42,12 +42,13 @@ function recoveryReason(error) {
     }
   }
   if (error?.authorizationDeferred === true) return "Waiting for authorization availability.";
+  if (error?.code === "ETIMEDOUT") return "Connection timed out.";
   if (error?.code === "ENOTFOUND" || error?.code === "EAI_AGAIN") return "Host name lookup failed.";
   if (networkFailures.has(error?.code)) return "Network connection failed.";
   return error?.retryOnDemand === true ? "Remote connection failed." : null;
 }
 
-function createStartupRecovery() {
+function createStartupRecovery(onFailure) {
   let pending = null;
   let running = null;
   let dispatch = null;
@@ -67,6 +68,7 @@ function createStartupRecovery() {
       dispatch = setImmediate(async () => {
         dispatch = null;
         try { await start(); }
+        catch { pending = null; await onFailure(); }
         finally { running = null; }
       });
       return `${reason} Relay is reconnecting. Wait for the connection confirmation.`;
@@ -170,7 +172,12 @@ export function createExtensionRuntime({
   let ready = false; // true only after a fully successful bootstrap (relay started)
   let bootError = null;
   let booting = true;
-  const recovery = createStartupRecovery();
+  const recovery = createStartupRecovery(async () => {
+    ready = false;
+    bootError = "Recovery failed unexpectedly. Reload extensions before retrying.";
+    try { await teardown(); } catch { /* recovery is disabled even if teardown fails */ }
+    try { relayLog(`agent-relay: ${bootError}`, { level: "error" }); } catch { /* retained for tool calls */ }
+  });
   let identityProposal;
   let stopRequested = false;
   let pendingShutdown = null;
@@ -352,6 +359,7 @@ export function createExtensionRuntime({
   }
 
   async function runTeardown(keepPublisher) {
+    let retired = true;
     if (!keepPublisher || stopRequested) clearRegisteredName();
     try {
       if (transport && self && !deregisteredSelf) {
@@ -362,7 +370,7 @@ export function createExtensionRuntime({
         );
       }
     } catch {
-      /* best-effort */
+      retired = false;
     }
     try {
       const target = relay ?? transport;
@@ -371,19 +379,22 @@ export function createExtensionRuntime({
         await target.stop?.();
       }
     } catch {
-      /* best-effort */
+      retired = false;
     }
     try {
       if (credentials && !closedCredentials) {
         closedCredentials = true;
+        let completed = false;
         await awaitWithTimeout(
-          Promise.resolve().then(() => credentials.close?.()),
+          Promise.resolve().then(() => credentials.close?.()).then(() => { completed = true; }),
           deregisterTimeoutMs,
         );
+        if (!completed) retired = false;
       }
     } catch {
-      /* best-effort */
+      retired = false;
     }
+    return retired;
   }
 
   function teardown(keepPublisher = false) {
@@ -619,12 +630,28 @@ export function createExtensionRuntime({
     } catch (err) {
       retired = true;
       ready = false;
-      bootError = errorMessage(err);
-      const reason = startingTransport && config.remote && config.createTransport && config.createCredentials
-        ? recoveryReason(err) : null;
-      await teardown(Boolean(reason));
+      let reason;
+      let delay;
+      try {
+        bootError = errorMessage(err);
+        const transient = startingTransport && config.remote ? recoveryReason(err) : null;
+        if (transient && config.createTransport && config.createCredentials) {
+          delay = err.retryAfterMs;
+          reason = transient;
+        } else if (transient) {
+          bootError += " Reload extensions after connectivity returns.";
+        }
+      } catch {
+        bootError = "The provider returned an unreadable startup error. Reload extensions.";
+      }
+      const cleaned = await teardown(Boolean(reason));
+      if (reason && !cleaned) {
+        reason = null;
+        clearRegisteredName();
+        bootError += " Cleanup was incomplete. Reload extensions before retrying.";
+      }
       if (!stopRequested) {
-        if (reason) recovery.arm(reason, err.retryAfterMs, () => connect(config, dataDir, sessionId, true));
+        if (reason) recovery.arm(reason, delay, () => connect(config, dataDir, sessionId, true));
         const hint = reason ? " Use list_relay_agents to retry the connection." : "";
         relayLog(`agent-relay failed to start: ${bootError}${hint}`, { level: "error" });
       }

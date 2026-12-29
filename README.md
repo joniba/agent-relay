@@ -421,7 +421,11 @@ async activate({ relay, self }) {
 - **Trusted, not sandboxed.** Loaded modules are **your own code** — only ever the modules you point at
   via the env var / plugin dir. The loader fetches nothing and never loads anything derived from message
   content.
-- **Connection recovery.** After a transient network failure or authorization deferral at
+- **Connection recovery.** A transport opts in with `transport.supportsExplicitRecovery: true`
+  when it can bound a recovery attempt and safely recreate its resources. Its credentials
+  must come from the same registration or the built-in no-credentials default. Replacing
+  either factory disables the old opt-in. Older plugins keep reload-based recovery.
+  After a transient network failure or authorization deferral at
   startup, the selected `transport.create` and `credentials` factories can be called again
   with `recovery: true` in their options. Return fresh resources, not stopped instances.
   Plugin discovery and session join are not repeated. A provider can set `retryOnDemand`

@@ -143,7 +143,13 @@ export async function startRelaySession({
       ).catch(() => {});
     }
     // Release the (possibly half-opened) transport so it can't leak, then propagate.
-    await Promise.resolve().then(() => (relay ? relay.stop() : config.transport.stop())).catch(() => {});
+    try {
+      await (relay ? relay.stop() : config.transport.stop());
+    } catch {
+      if (config.createTransport) {
+        throw new Error("Startup cleanup was incomplete. Reload extensions before retrying.", { cause: err });
+      }
+    }
     throw err;
   }
 
