@@ -42,10 +42,15 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
  *   interceptors: import('./seams/interceptor.mjs').Interceptor[],
  *   plugins: Array<{ name: string, tools: Array<object>, briefing: string|null, activate: Function|null }>,
  *   remote: boolean,
+ *   createTransport?: (options?: {recovery: boolean}) => import('./seams/transport.mjs').Transport,
+ *   createCredentials?: (options?: {recovery: boolean}) => import('./seams/credentials.mjs').CredentialProvider,
  * }>}
  */
 export async function createConfig({ env = process.env, dataDir, log = () => {}, reservedToolNames = [] } = {}) {
   const registry = await loadPlugins({ env, dataDir, log, reservedToolNames });
+  // Recreate only the selected connection resources, never rediscover plugins
+  // or replace the tool handlers already registered with the session.
+  const createTransport = (options) => registry.transport.create({ log, ...options });
   return {
     identity: registry.identity ?? {
       resolve: async (session) =>
@@ -57,7 +62,12 @@ export async function createConfig({ env = process.env, dataDir, log = () => {},
     // a plugin supplied the transport, false on the local default. NOT used for wiring.
     remote: !!registry.transport,
     ...(registry.transport
-      ? { transport: registry.transport.create({ log }), credentials: registry.credentials ?? createNoneCredentials() }
+      ? {
+          transport: createTransport(),
+          credentials: registry.credentials ?? createNoneCredentials(),
+          createTransport,
+          createCredentials: registry.createCredentials ?? createNoneCredentials,
+        }
       : await localSlice(env)),
   };
 }

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { createExtensionRuntime } from "../extension/entry.mjs";
-import { activatePlugins } from "../extension/bootstrap.mjs";
+import { activatePlugins, startRelaySession } from "../extension/bootstrap.mjs";
 
 // The boot sequence used to be top-level in extension.mjs and therefore untestable.
 // These exercise the part that matters most about the reorder: plugins now load
@@ -732,6 +732,118 @@ test("deferred createRelayLog failure records bootError so tools report startup 
   assert.equal(res.resultType, "failure");
   assert.match(res.textResultForLlm, /failed to start.*logger module unavailable/);
   assert.ok(sessionLogs.some((e) => e.msg.includes("logger module unavailable") && e.opts?.level === "error"));
+});
+
+test("explicit use after a DNS failure rebuilds one connection without rejoining or replaying a send", async () => {
+  const release = Promise.withResolvers();
+  let firstRegistration;
+  let activations = 0;
+  let attempts = 0;
+  let sends = 0;
+  const closed = [];
+  const createCredentials = () => {
+    const generation = ++attempts;
+    return { get: async () => generation, close: async () => closed.push(generation) };
+  };
+  const createTransport = () => ({
+    async init({ credentials, onRegistered }) {
+      if (await credentials.get() === 1) {
+        firstRegistration = onRegistered;
+        throw Object.assign(new Error("lookup failed"), { code: "ENOTFOUND" });
+      }
+      await release.promise;
+    },
+    async register(self) { self.name = "recovered"; },
+    async deregister() {},
+    async listAgents() { return [{ id: "peer", name: "peer" }]; },
+    async send() { sends++; throw Object.assign(new Error("delivery uncertain"), { code: "ECONNRESET" }); },
+    startReceiving() {},
+    async stop() {},
+  });
+  const h = harness({
+    config: {
+      remote: true, identity: { resolve: async () => ({ id: "s", name: "fixture" }) },
+      credentials: createCredentials(), transport: createTransport(), createTransport, createCredentials,
+      plugins: [{ name: "test", tools: [aTool("extra")], activate: () => { activations++; } }],
+    },
+    deps: { startRelaySession },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  const [send, list, extra] = h.joined[0].tools;
+  const args = { to: "peer", content: "once" };
+  assert.deepEqual(closed, [1]);
+  assert.equal(attempts, 1);
+  assert.deepEqual(await runtime.state().hooks.onSessionStart(), {});
+  const replies = await Promise.all([send.handler(args), list.handler({}), extra.handler({})]);
+  assert.ok(replies.every(r => r.resultType === "failure"));
+  assert.match(replies[0].textResultForLlm, /not run or queued/);
+  assert.equal(attempts, 2);
+  release.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.joined.length, 1);
+  assert.equal(activations, 1);
+  firstRegistration({ id: "s", name: "obsolete" });
+  assert.deepEqual(h.names, ["recovered"]);
+  assert.equal((await extra.handler({})).resultType, "success");
+  assert.match((await list.handler({})).textResultForLlm, /peer/);
+  assert.equal(sends, 0);
+  assert.equal((await send.handler(args)).resultType, "failure");
+  assert.equal(sends, 1);
+  assert.equal(attempts, 2);
+  await runtime.shutdown();
+  assert.deepEqual(closed, [1, 2]);
+});
+
+test("a stopped helper can retry on demand but a subsequent sign-in failure stays actionable", async () => {
+  let attempts = 0;
+  const h = harness({
+    config: { remote: true, createTransport: () => ({}), createCredentials: () => ({}) },
+    deps: { startRelaySession: async () => {
+      if (++attempts === 1) throw Object.assign(new Error("deadline"), { retryable: false, retryOnDemand: true });
+      throw Object.assign(new Error("run the repair command"), { retryable: false });
+    } },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  const list = h.joined[0].tools[1];
+  assert.match((await list.handler({})).textResultForLlm, /reconnecting/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match((await list.handler({})).textResultForLlm, /run the repair command/);
+  assert.equal(attempts, 2);
+  await runtime.shutdown();
+});
+
+test("deferred startup respects the provider delay and shutdown cancels pending recovery", async t => {
+  let attempts = 0;
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const started = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const h = harness({
+    config: {
+      remote: true, createTransport: () => ({ stop: () => cancelled.resolve() }), createCredentials: () => ({}),
+    },
+    deps: { startRelaySession: async () => {
+      if (++attempts === 1) throw Object.assign(new Error("busy"), { authorizationDeferred: true, retryAfterMs: 6000 });
+      started.resolve();
+      await cancelled.promise;
+      throw Object.assign(new Error("stopped"), { code: "EAI_AGAIN" });
+    } },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  const list = h.joined[0].tools[1];
+  assert.match((await list.handler({})).textResultForLlm, /6 seconds/);
+  now = 6000;
+  assert.equal(attempts, 1);
+  assert.match((await list.handler({})).textResultForLlm, /reconnecting/);
+  await started.promise;
+  await runtime.shutdown();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match((await list.handler({})).textResultForLlm, /shut down/);
+  assert.equal(attempts, 2);
+  assert.deepEqual(h.names, []);
 });
 
 test("runtime transport failures in core tools return structured failure results", async () => {

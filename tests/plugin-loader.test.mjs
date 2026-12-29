@@ -179,11 +179,15 @@ test("transport, credentials, and identity are single-instance, last-loaded wins
   assert.equal((await reg.identity.resolve()).name, "i2");
 });
 
-test("a credentials factory is invoked once and its provider (not the factory) is stored", async () => {
+test("initial credentials are created once; recovery uses the selected factory and validates its result", async () => {
   let calls = 0;
   const provider = { async get() { return "tok"; } };
   const importer = fakeImporter({
-    "c.mjs": mod(() => ({ credentials: () => { calls += 1; return provider; } })),
+    "c.mjs": mod(() => ({ credentials: (options) => {
+      calls++;
+      if (!options?.recovery) return provider;
+      return calls === 2 ? { async get() { return "new"; } } : {};
+    } })),
   });
   const reg = await loadPlugins(
     { env: { AGENT_RELAY_PLUGINS: "/p/c.mjs" }, dataDir: null },
@@ -192,6 +196,8 @@ test("a credentials factory is invoked once and its provider (not the factory) i
   assert.equal(calls, 1);
   assert.equal(reg.credentials, provider);
   assert.equal(await reg.credentials.get(), "tok");
+  assert.equal(await reg.createCredentials({ recovery: true }).get(), "new");
+  assert.throws(() => reg.createCredentials({ recovery: true }), /credentials provider has no get/);
 });
 
 test("nothing configured -> empty registry", async () => {

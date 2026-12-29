@@ -25,6 +25,16 @@ import { formatRoster } from "./roster.mjs";
 import { awaitWithTimeout } from "./await-with-timeout.mjs";
 import { join } from "node:path";
 
+const networkFailures = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH",
+]);
+
+function canRetryStartup(error) {
+  // A provider may forbid immediate retries but permit a later explicit request.
+  if (error?.retryOnDemand !== undefined) return error.retryOnDemand === true;
+  return error?.retryable !== false && (error?.authorizationDeferred === true || networkFailures.has(error?.code));
+}
+
 /**
  * Narrow the relay to what a plugin legitimately needs. A plugin gets to send and to
  * see who is reachable; it does not get to stop the relay or reach the transport,
@@ -45,8 +55,7 @@ function pluginRelayFacade(relay) {
  * Two distinct conditions have to be told apart, and both were previously reported
  * with the plugin's own transient "not ready" message:
  *
- * - the relay is not usable at all — still booting, or boot *failed*, in which case
- *   retrying can never help and the caller needs the real reason; and
+ * - the relay is not usable at all — still booting, reconnecting, or failed; and
  * - this particular plugin failed to activate while the session is otherwise healthy.
  *
  * @param {Array<{ tools: Array<object> }>} plugins
@@ -114,7 +123,9 @@ export function createExtensionRuntime({
   let credentials = null;
   let session = null;
   let ready = false; // true only after a fully successful bootstrap (relay started)
-  let bootError = null; // set if plugin loading or bootstrap failed (terminal, not transient)
+  let bootError = null;
+  let booting = true;
+  let retryStartup = null;
   let stopRequested = false;
   let pendingShutdown = null;
   let deregisteredSelf = false;
@@ -155,6 +166,24 @@ export function createExtensionRuntime({
   function notReadyResult() {
     if (stopRequested) {
       return { textResultForLlm: "agent-relay has shut down.", resultType: "failure" };
+    }
+    if (retryStartup) {
+      const { start, after } = retryStartup;
+      const remaining = after - performance.now();
+      if (remaining > 0) {
+        return {
+          textResultForLlm: `agent-relay startup deferred. Retry in ${Math.ceil(remaining / 1000)} seconds. No operation was queued.`,
+          resultType: "failure",
+        };
+      }
+      // Consume the retry before yielding. Never retain or replay the tool arguments.
+      retryStartup = null;
+      bootError = null;
+      void start();
+      return {
+        textResultForLlm: "agent-relay is reconnecting. This operation was not run or queued. Wait for the connection confirmation, then try again.",
+        resultType: "failure",
+      };
     }
     if (bootError) {
       return { textResultForLlm: `agent-relay failed to start: ${bootError}`, resultType: "failure" };
@@ -330,6 +359,7 @@ export function createExtensionRuntime({
   /** Deregister presence then stop the transport. Coalesced and idempotent. */
   async function shutdown() {
     stopRequested = true;
+    retryStartup = null;
     ready = false;
     return teardown();
   }
@@ -402,9 +432,7 @@ export function createExtensionRuntime({
     const sessionId = String(session.sessionId ?? "");
     const sessionTag = () => `${self?.name ?? ""} ${sessionId.slice(0, 8)}`.trim();
 
-    let booting = true;
     let fileLog = () => {};
-    let relayLogReady = false;
 
     try {
       // A rolling on-disk log in the canonical data dir, so diagnostics survive after the
@@ -428,7 +456,6 @@ export function createExtensionRuntime({
         fileLog,
         isBooting: () => booting,
       });
-      relayLogReady = true;
       if (stopRequested) return;
 
       // One boot line establishes the per-session context every later line is read against:
@@ -441,7 +468,34 @@ export function createExtensionRuntime({
       // are synchronous, so nothing can interleave between them.
       for (const [message, opts] of buffered.splice(0)) relayLog(message, opts);
       logSink = relayLog;
+    } catch (err) {
+      bootError = errorMessage(err);
+      await teardown();
+      if (!stopRequested) {
+        const line = `agent-relay failed to start: ${bootError}`;
+        try { fileLog(line, { level: "error" }); } catch { /* best-effort */ }
+        try { Promise.resolve(session.log?.(line, { level: "error" })).catch(() => {}); } catch { /* best-effort */ }
+      }
+      return;
+    }
+    await connect(config, dataDir, sessionId);
+  }
 
+  async function connect(config, dataDir, sessionId, recovering = false) {
+    booting = true;
+    let startingTransport = false;
+    let retired = false;
+    try {
+      if (recovering) {
+        transport = config.createTransport({ recovery: true });
+        if (transport === stoppedTarget) throw new Error("transport factory returned a stopped transport");
+        credentials = config.createCredentials({ recovery: true });
+        if (credentials === config.credentials && credentials.close) {
+          throw new Error("credentials factory returned a closed provider");
+        }
+        closedCredentials = false;
+        config = { ...config, transport, credentials };
+      }
       if (dataDir && !stopRequested) {
         try {
           namePublisher = await createRegisteredNamePublisher({
@@ -475,17 +529,20 @@ export function createExtensionRuntime({
       // exactly which.
       relayLog(`connecting via ${config.remote ? "remote" : "local"} transport…`);
       let registrationNotified = false;
+      startingTransport = true;
       const started = await startRelaySession({
         session,
         config,
         log: relayLog,
         onRegistered: (identity) => {
+          if (retired) return;
           registrationNotified = true;
           publishRegisteredName(identity);
         },
-        isStopped: () => stopRequested,
+        isStopped: () => stopRequested || retired,
         deregisterTimeoutMs,
       });
+      startingTransport = false;
       relay = started.relay;
       self = started.self;
       transport = started.transport;
@@ -520,19 +577,20 @@ export function createExtensionRuntime({
       // itself ready would have tools dereferencing a null relay.
       ready = true;
     } catch (err) {
-      // Any boot failure (a transport that couldn't come up) marks the relay INACTIVE
-      // for this session - no silent fallback to a different mesh.
+      retired = true;
       ready = false;
       bootError = errorMessage(err);
       await teardown();
       if (!stopRequested) {
-        const failureLine = `agent-relay failed to start: ${bootError}`;
-        if (relayLogReady) {
-          relayLog(failureLine, { level: "error" });
-        } else {
-          try { fileLog(failureLine, { level: "error" }); } catch { /* best-effort */ }
-          try { Promise.resolve(session.log?.(failureLine, { level: "error" })).catch(() => {}); } catch { /* best-effort */ }
+        if (startingTransport && config.remote && config.createTransport && config.createCredentials && canRetryStartup(err)) {
+          const delay = Number.isFinite(err.retryAfterMs) ? Math.max(0, err.retryAfterMs) : 0;
+          retryStartup = {
+            after: performance.now() + delay,
+            start: () => connect(config, dataDir, sessionId, true),
+          };
         }
+        const hint = retryStartup ? " Use list_relay_agents to retry the connection." : "";
+        relayLog(`agent-relay failed to start: ${bootError}${hint}`, { level: "error" });
       }
     } finally {
       // If a teardown was requested while we were booting, honor it now — including
