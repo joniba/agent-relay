@@ -368,7 +368,10 @@ export function createExtensionRuntime({
     const target = relay ?? transport;
     if (target && target !== stoppedTarget) {
       stoppedTarget = target;
-      if (!await cleanupWithin(() => target.stop?.(), deregisterTimeoutMs)) retired = false;
+      // A live transport owns its graceful drain. Only failed startup needs
+      // a bounded retirement decision before considering another generation.
+      const deadline = stopRequested && relay ? null : deregisterTimeoutMs;
+      if (!await cleanupWithin(() => target.stop?.(), deadline)) retired = false;
     }
     if (credentials && !closedCredentials) {
       closedCredentials = true;
@@ -619,7 +622,9 @@ export function createExtensionRuntime({
           delay = err.retryAfterMs;
           reason = transient;
         } else if (transient) {
-          bootError = `${transient} Reload extensions once the condition clears.`;
+          const wait = Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0
+            ? ` Wait at least ${Math.ceil(err.retryAfterMs / 1000)} seconds.` : "";
+          bootError = `${transient}${wait} Reload extensions once the condition clears.`;
         }
       } catch {
         bootError = "The provider returned an unreadable startup error. Reload extensions.";

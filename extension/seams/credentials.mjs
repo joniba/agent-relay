@@ -12,9 +12,11 @@
  *   Return credentials for the transport, or null when none are needed.
  *   A rejected error with `retryable === false` signals that startup should not
  *   retry acquisition.
- * @property {() => Promise<void>|void} [close]
+ * @property {() => Promise<void|false>|void|false} [close]
  *   Optional idempotent cleanup hook invoked on teardown (possibly before `get()`
  *   or more than once) to cancel in-flight acquisition and release cached material.
+ *   Void confirms cleanup. Return false or reject if retirement is uncertain;
+ *   explicit recovery must not replace a provider in that state.
  */
 
 /**

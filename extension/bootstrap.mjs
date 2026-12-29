@@ -136,7 +136,8 @@ export async function startRelaySession({
     });
     relay.start();
   } catch (err) {
-    const offline = !registered || await cleanupWithin(() => config.transport.deregister(self), deregisterTimeoutMs);
+    const offline = !(registered || notifiedInitial) ||
+      await cleanupWithin(() => config.transport.deregister(self), deregisterTimeoutMs);
     const stopped = await cleanupWithin(() => relay ? relay.stop() : config.transport.stop(), deregisterTimeoutMs);
     if (config.createTransport && (!offline || !stopped)) {
       throw new AggregateError([err], "Startup cleanup was incomplete. Reload extensions before retrying.");

@@ -29,8 +29,9 @@
  *   configuration — so a transport that replaces silently erases everything that
  *   session had published, on its second boot, with no error anywhere.
  *
- * @property {(self: AgentIdentity) => Promise<void>} deregister
+ * @property {(self: AgentIdentity) => Promise<void|false>} deregister
  *   Remove this session from discovery (called on session end).
+ *   Return false or reject if deregistration cannot be confirmed.
  *
  * @property {() => Promise<AgentIdentity[]>} listAgents
  *   Return the currently-addressable sessions (realizes F3 discovery). This
@@ -96,14 +97,16 @@
  *   dead-letter or cap retries) — the core already consumes interceptor-level
  *   poison, so a rejected handler here means a genuine transient wake failure.
  *
- * @property {() => Promise<void>} stop
+ * @property {() => Promise<void|false>} stop
  *   Terminal: stop receiving, cancel any in-flight startup/initialization, and
  *   release resources (timers, connections, DB handles). MUST be idempotent,
  *   safe to call before `init()` or concurrently with `init()`/`register()`, and
  *   MUST quiesce any in-flight delivery before releasing resources. This is
  *   distinct from {@link Transport.deregister}: callers SHOULD `deregister` (to
  *   promptly remove presence) and THEN `stop`; a transport MAY also let presence
- *   lapse via staleness if only `stop` is called.
+ *   lapse via staleness if only `stop` is called. Void confirms completion.
+ *   Return false or reject if retirement is uncertain; recovery must not
+ *   replace that transport. Repeated calls must preserve this outcome.
  */
 
 /**

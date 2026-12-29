@@ -336,6 +336,19 @@ test("frozen proposals and captured mutable proposals independently isolate alia
   }
 });
 
+test("notification of a committed registration requires deregistration even if the promise rejects", async () => {
+  const t = fakeTransport();
+  let offline = 0;
+  t.register = async self => {
+    t.calls.ctx.onRegistered(self);
+    throw new Error("post-commit failure");
+  };
+  t.deregister = async () => { offline++; };
+  await assert.rejects(startRelaySession({ session: fakeSession(), config: configFor(t) }), /post-commit failure/);
+  assert.equal(offline, 1);
+  assert.equal(t.calls.stopped, 1);
+});
+
 test("error during startReceiving after register deregisters and stops transport", async () => {
   const t = fakeTransport();
   let deregistered = 0;

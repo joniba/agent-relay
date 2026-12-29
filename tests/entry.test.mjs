@@ -555,6 +555,31 @@ test("shutdown deregisters presence then stops the relay, and is idempotent", as
   assert.equal(closed, 1);
 });
 
+test("graceful shutdown waits for delivery before closing credentials even past the deregistration deadline", async () => {
+  const draining = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let closed = false;
+  const h = harness({
+    config: { credentials: { close: () => { closed = true; } } },
+    deps: { deregisterTimeoutMs: 5, startRelaySession: async () => ({
+      relay: { stop: async () => { draining.resolve(); await release.promise; } },
+      self: { id: "s", name: "s" }, transport: { deregister() {} },
+    }) },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  const stopping = runtime.shutdown();
+  await draining.promise;
+  try {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(closed, false);
+  } finally {
+    release.resolve();
+    await stopping;
+  }
+  assert.equal(closed, true);
+});
+
 test("shutdown before the relay exists does not throw", async () => {
   const h = harness();
   await createExtensionRuntime(h.deps).shutdown();
@@ -909,6 +934,21 @@ test("deferred startup respects the provider delay and shutdown cancels pending 
   assert.match((await list.handler({})).textResultForLlm, /shut down/);
   assert.equal(attempts, 2);
   assert.deepEqual(h.names, []);
+});
+
+test("legacy deferrals preserve the delay without suggesting unsupported retries", async () => {
+  const h = harness({
+    config: { remote: true },
+    deps: { startRelaySession: async () => {
+      throw Object.assign(new Error("Retry this request shortly."), { authorizationDeferred: true, retryAfterMs: 6050 });
+    } },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  const res = await h.joined[0].tools[1].handler({});
+  assert.match(res.textResultForLlm, /7 seconds.*Reload extensions/);
+  assert.doesNotMatch(res.textResultForLlm, /Retry this request/);
+  await runtime.shutdown();
 });
 
 test("a failed stop or credential cleanup prevents replacing the previous connection", async () => {
