@@ -26,13 +26,49 @@ import { awaitWithTimeout } from "./await-with-timeout.mjs";
 import { join } from "node:path";
 
 const networkFailures = new Set([
-  "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH",
+  "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "EPIPE",
 ]);
 
-function canRetryStartup(error) {
-  // A provider may forbid immediate retries but permit a later explicit request.
-  if (error?.retryOnDemand !== undefined) return error.retryOnDemand === true;
-  return error?.retryable !== false && (error?.authorizationDeferred === true || networkFailures.has(error?.code));
+function recoveryReason(error) {
+  if (error?.retryOnDemand === false || (error?.retryable === false && error.retryOnDemand !== true)) return null;
+  if (error?.authorizationDeferred === true) return "Waiting for authorization availability.";
+  if (error?.code === "ENOTFOUND" || error?.code === "EAI_AGAIN") return "Host name lookup failed.";
+  if (networkFailures.has(error?.code)) return "Network connection failed.";
+  if (error?.retryOnDemand !== true) return null;
+  return error.authorizationTimedOut === true ? "Authorization timed out." : "Remote connection failed.";
+}
+
+function createStartupRecovery() {
+  let pending = null;
+  let running = null;
+  let dispatch = null;
+  return {
+    arm(reason, delay, start) {
+      pending = { reason, after: performance.now() + (Number.isFinite(delay) ? Math.max(0, delay) : 0), start };
+    },
+    request() {
+      if (running) return `${running} Relay is reconnecting. Wait for the connection confirmation.`;
+      if (!pending) return null;
+      const { reason, after, start } = pending;
+      const remaining = after - performance.now();
+      if (remaining > 0) return `${reason} Retry in ${Math.ceil(remaining / 1000)} seconds.`;
+      // Reserve before yielding; the calling tool returns before any factory runs.
+      pending = null;
+      running = reason;
+      dispatch = setImmediate(async () => {
+        dispatch = null;
+        try { await start(); }
+        finally { running = null; }
+      });
+      return `${reason} Relay is reconnecting. Wait for the connection confirmation.`;
+    },
+    cancel() {
+      if (dispatch) clearImmediate(dispatch);
+      dispatch = null;
+      pending = null;
+      running = null;
+    },
+  };
 }
 
 /**
@@ -125,7 +161,8 @@ export function createExtensionRuntime({
   let ready = false; // true only after a fully successful bootstrap (relay started)
   let bootError = null;
   let booting = true;
-  let retryStartup = null;
+  const recovery = createStartupRecovery();
+  let identityProposal;
   let stopRequested = false;
   let pendingShutdown = null;
   let deregisteredSelf = false;
@@ -167,21 +204,10 @@ export function createExtensionRuntime({
     if (stopRequested) {
       return { textResultForLlm: "agent-relay has shut down.", resultType: "failure" };
     }
-    if (retryStartup) {
-      const { start, after } = retryStartup;
-      const remaining = after - performance.now();
-      if (remaining > 0) {
-        return {
-          textResultForLlm: `agent-relay startup deferred. Retry in ${Math.ceil(remaining / 1000)} seconds. No operation was queued.`,
-          resultType: "failure",
-        };
-      }
-      // Consume the retry before yielding. Never retain or replay the tool arguments.
-      retryStartup = null;
-      bootError = null;
-      void start();
+    const status = recovery.request();
+    if (status) {
       return {
-        textResultForLlm: "agent-relay is reconnecting. This operation was not run or queued. Wait for the connection confirmation, then try again.",
+        textResultForLlm: `agent-relay: ${status} This operation was not run or queued.`,
         resultType: "failure",
       };
     }
@@ -233,7 +259,7 @@ export function createExtensionRuntime({
                   `Any reply will arrive automatically as a new turn — do not poll.`,
                 resultType: "success",
               }
-            : { textResultForLlm: `Could not send message: ${res.error}`, resultType: "failure" };
+            : { textResultForLlm: res.deliveryUncertain ? res.error : `Could not send message: ${res.error}`, resultType: "failure" };
         } catch (err) {
           return {
             textResultForLlm: `Could not send message: ${errorMessage(err)}`,
@@ -316,8 +342,8 @@ export function createExtensionRuntime({
     }
   }
 
-  async function runTeardown() {
-    clearRegisteredName();
+  async function runTeardown(keepPublisher) {
+    if (!keepPublisher || stopRequested) clearRegisteredName();
     try {
       if (transport && self && !deregisteredSelf) {
         deregisteredSelf = true;
@@ -351,15 +377,15 @@ export function createExtensionRuntime({
     }
   }
 
-  function teardown() {
-    pendingShutdown = (pendingShutdown ?? Promise.resolve()).then(runTeardown);
+  function teardown(keepPublisher = false) {
+    pendingShutdown = (pendingShutdown ?? Promise.resolve()).then(() => runTeardown(keepPublisher));
     return pendingShutdown;
   }
 
   /** Deregister presence then stop the transport. Coalesced and idempotent. */
   async function shutdown() {
     stopRequested = true;
-    retryStartup = null;
+    recovery.cancel();
     ready = false;
     return teardown();
   }
@@ -482,11 +508,13 @@ export function createExtensionRuntime({
   }
 
   async function connect(config, dataDir, sessionId, recovering = false) {
+    if (stopRequested) return;
     booting = true;
     let startingTransport = false;
     let retired = false;
     try {
       if (recovering) {
+        bootError = null;
         transport = config.createTransport({ recovery: true });
         if (transport === stoppedTarget) throw new Error("transport factory returned a stopped transport");
         credentials = config.createCredentials({ recovery: true });
@@ -496,7 +524,7 @@ export function createExtensionRuntime({
         closedCredentials = false;
         config = { ...config, transport, credentials };
       }
-      if (dataDir && !stopRequested) {
+      if (!recovering && dataDir && !stopRequested) {
         try {
           namePublisher = await createRegisteredNamePublisher({
             dir: dataDir,
@@ -528,16 +556,19 @@ export function createExtensionRuntime({
       // silently, or the process exited first. With it, a log that stops here says
       // exactly which.
       relayLog(`connecting via ${config.remote ? "remote" : "local"} transport…`);
-      let registrationNotified = false;
+      if (config.remote && config.identity) {
+        identityProposal ??= await config.identity.resolve(session);
+        if (stopRequested) return;
+        // Registration may mutate the alias. Keep the original proposal for retries.
+        config = { ...config, identity: { resolve: () => structuredClone(identityProposal) } };
+      }
       startingTransport = true;
       const started = await startRelaySession({
         session,
         config,
         log: relayLog,
         onRegistered: (identity) => {
-          if (retired) return;
-          registrationNotified = true;
-          publishRegisteredName(identity);
+          if (!retired && relay) publishRegisteredName(identity);
         },
         isStopped: () => stopRequested || retired,
         deregisterTimeoutMs,
@@ -547,8 +578,9 @@ export function createExtensionRuntime({
       self = started.self;
       transport = started.transport;
       if (stopRequested) return;
-      // Fallback for mocked/legacy startRelaySession wrappers that did not invoke onRegistered.
-      if (!registrationNotified) publishRegisteredName(self);
+      // Publish only after bootstrap succeeds. A failed attempt keeps its empty
+      // runtime-owned snapshot without reclaiming a newer runtime's pointer.
+      publishRegisteredName(self);
       // File-only registration detail (id/name) for the log; the human-facing
       // confirmation is the single terminal line below.
       relayLog(`registered id=${String(self.id ?? "").slice(0, 8)} name=${self.name}`);
@@ -580,16 +612,12 @@ export function createExtensionRuntime({
       retired = true;
       ready = false;
       bootError = errorMessage(err);
-      await teardown();
+      const reason = startingTransport && config.remote && config.createTransport && config.createCredentials
+        ? recoveryReason(err) : null;
+      await teardown(Boolean(reason));
       if (!stopRequested) {
-        if (startingTransport && config.remote && config.createTransport && config.createCredentials && canRetryStartup(err)) {
-          const delay = Number.isFinite(err.retryAfterMs) ? Math.max(0, err.retryAfterMs) : 0;
-          retryStartup = {
-            after: performance.now() + delay,
-            start: () => connect(config, dataDir, sessionId, true),
-          };
-        }
-        const hint = retryStartup ? " Use list_relay_agents to retry the connection." : "";
+        if (reason) recovery.arm(reason, err.retryAfterMs, () => connect(config, dataDir, sessionId, true));
+        const hint = reason ? " Use list_relay_agents to retry the connection." : "";
         relayLog(`agent-relay failed to start: ${bootError}${hint}`, { level: "error" });
       }
     } finally {

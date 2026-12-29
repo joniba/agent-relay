@@ -42,7 +42,7 @@ export function createRelay({ sink, self, transport, interceptors = [] }) {
    * maps tool-call args to this and formats the result.
    *
    * @param {{ to?: string, content?: string, inReplyTo?: string }} args
-   * @returns {Promise<{ ok: boolean, id?: string, error?: string }>}
+   * @returns {Promise<{ ok: boolean, id?: string, error?: string, deliveryUncertain?: boolean }>}
    */
   async function sendMessage({ to, content, inReplyTo } = {}) {
     if (!to) return { ok: false, error: "'to' is required" };
@@ -67,7 +67,13 @@ export function createRelay({ sink, self, transport, interceptors = [] }) {
     if (!gated) return { ok: false, error: "message blocked by an interceptor" };
 
     const startedAt = performance.now();
-    const result = await transport.send(gated);
+    let result;
+    try {
+      result = await transport.send(gated);
+    } catch (error) {
+      if (error?.deliveryUncertain === false) throw error;
+      return { ok: false, deliveryUncertain: true, error: "Delivery is uncertain. Check with the recipient before resending." };
+    }
     const ms = Math.round(performance.now() - startedAt);
     if (!result || !result.accepted) {
       return { ok: false, error: (result && result.error) || "transport rejected the message" };

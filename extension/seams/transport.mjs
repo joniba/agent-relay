@@ -81,7 +81,9 @@
  *   `id` if one matches, else to the most-recently-active session with that
  *   `name` (names may collide; ids are unique). Resolves once the transport
  *   considers the message accepted; returns `{accepted:false, error}` for an
- *   unknown recipient. The opaque `message.meta` MUST be carried through untouched.
+ *   unknown recipient. A thrown error means delivery is uncertain unless the
+ *   transport explicitly sets `deliveryUncertain: false` before submission.
+ *   The opaque `message.meta` MUST be carried through untouched.
  *
  * @property {(onMessage: (message: Message) => (void | Promise<void>)) => void} startReceiving
  *   Inbound: begin delivering messages addressed to this session by invoking
