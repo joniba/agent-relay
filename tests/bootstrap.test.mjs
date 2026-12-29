@@ -302,6 +302,25 @@ test("a remote transport can choose a new alias without an identity observer", a
   await started.relay.stop();
 });
 
+test("proposal capture works without a remote hint and must succeed before registration", async () => {
+  const transport = fakeTransport();
+  const proposal = Object.freeze({ id: "test", name: "first", candidates: ["first", "other"] });
+  let registrations = 0;
+  transport.register = async self => { registrations++; self.name = "other"; };
+  const config = { ...configFor(transport), identity: { resolve: () => proposal } };
+  await assert.rejects(startRelaySession({
+    session: fakeSession(), config, onIdentityResolved() { throw new Error("proposal capture failed"); },
+  }), /proposal capture failed/);
+  assert.equal(registrations, 0);
+  let captured;
+  const started = await startRelaySession({
+    session: fakeSession(), config, onIdentityResolved(value) { captured = value; },
+  });
+  assert.equal(captured.name, "first");
+  assert.equal(started.self.name, "other");
+  await started.relay.stop();
+});
+
 test("error during startReceiving after register deregisters and stops transport", async () => {
   const t = fakeTransport();
   let deregistered = 0;

@@ -59,6 +59,8 @@ export const ACTIVATE_TIMEOUT_MS = 15_000;
  *   Optional notification after registration, including transport-owned reconnects.
  * @param {import('./seams/identity.mjs').AgentIdentity} [deps.identityProposal]
  * @param {(proposal: import('./seams/identity.mjs').AgentIdentity) => void} [deps.onIdentityResolved]
+ *   Synchronous handoff of the reusable proposal, not a best-effort notification.
+ *   If provided, it must succeed before any transport operation is attempted.
  * @param {() => boolean} [deps.isStopped]
  *   Optional cancellation check polled across awaited startup stages so teardown
  *   during bootstrap cannot proceed into transport initialization or receiving.
@@ -85,7 +87,8 @@ export async function startRelaySession({
   abortIfStopped();
   const proposal = identityProposal ?? await config.identity.resolve(session);
   abortIfStopped();
-  const self = config.remote || identityProposal ? copyProposal(proposal) : proposal;
+  const self = config.remote || identityProposal || onIdentityResolved || Object.isFrozen(proposal)
+    ? copyProposal(proposal) : proposal;
   onIdentityResolved?.(identityProposal ?? copyProposal(self));
   let notifiedInitial = false;
   const notifyRegistered = (identity) => {
