@@ -289,6 +289,19 @@ test("frozen fixed-alias identity succeeds without throwing on unchanged name", 
   assert.deepEqual(seen, ["fixed-alias"]);
 });
 
+test("a remote transport can choose a new alias without an identity observer", async () => {
+  const proposal = Object.freeze({ id: "test", name: "first", candidates: ["first", "other"] });
+  const transport = fakeTransport();
+  transport.register = async self => { self.name = self.candidates[1]; };
+  const started = await startRelaySession({
+    session: fakeSession(),
+    config: { ...configFor(transport), remote: true, identity: { resolve: () => proposal } },
+  });
+  assert.equal(started.self.name, "other");
+  assert.equal(proposal.name, "first");
+  await started.relay.stop();
+});
+
 test("error during startReceiving after register deregisters and stops transport", async () => {
   const t = fakeTransport();
   let deregistered = 0;
