@@ -82,6 +82,29 @@ function createStartupRecovery(onFailure) {
   };
 }
 
+// Bootstrap and shutdown can observe the same commit before startRelaySession
+// returns. Give that registration a single, bounded offline transition.
+function registrationGuard(transport, timeoutMs) {
+  let pending;
+  let committed;
+  let offline;
+  return {
+    begin() { pending = Promise.withResolvers(); },
+    commit(identity) {
+      committed = identity;
+      pending?.resolve();
+    },
+    settle() { pending?.resolve(); },
+    async retire(identity) {
+      if (pending && !committed && !await cleanupWithin(() => pending.promise, timeoutMs)) return false;
+      const target = committed ?? identity;
+      if (!target) return true;
+      offline ??= cleanupWithin(() => transport.deregister(target), timeoutMs);
+      return offline;
+    },
+  };
+}
+
 /**
  * Narrow the relay to what a plugin legitimately needs. A plugin gets to send and to
  * see who is reachable; it does not get to stop the relay or reach the transport,
@@ -181,7 +204,7 @@ export function createExtensionRuntime({
   let identityProposal;
   let stopRequested = false;
   let pendingShutdown = null;
-  let deregisteredSelf = false;
+  let registration = null;
   let closedCredentials = false;
   let stoppedTarget = null;
   let loadedPlugins = [];
@@ -361,9 +384,8 @@ export function createExtensionRuntime({
   async function runTeardown(keepPublisher) {
     let retired = true;
     if (!keepPublisher || stopRequested) clearRegisteredName();
-    if (transport && self && !deregisteredSelf) {
-      deregisteredSelf = true;
-      retired = await cleanupWithin(() => transport.deregister(self), deregisterTimeoutMs);
+    if (registration) {
+      retired = await registration.retire(self);
     }
     const target = relay ?? transport;
     if (target && target !== stoppedTarget) {
@@ -560,9 +582,11 @@ export function createExtensionRuntime({
       // exactly which.
       relayLog(`connecting via ${config.remote ? "remote" : "local"} transport…`);
       startingTransport = !config.identity;
+      registration = registrationGuard(config.transport, deregisterTimeoutMs);
       const started = await startRelaySession({
         session,
         config,
+        registration,
         log: relayLog,
         identityProposal,
         onIdentityResolved: config.remote ? proposal => {
@@ -579,6 +603,7 @@ export function createExtensionRuntime({
       relay = started.relay;
       self = started.self;
       transport = started.transport;
+      if (transport !== config.transport) registration = registrationGuard(transport, deregisterTimeoutMs);
       if (stopRequested) return;
       // Publish only after bootstrap succeeds. A failed attempt keeps its empty
       // runtime-owned snapshot without reclaiming a newer runtime's pointer.

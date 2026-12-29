@@ -978,6 +978,45 @@ test("a failed stop or credential cleanup prevents replacing the previous connec
   }
 });
 
+test("shutdown during registration retires committed presence once before stopping the transport", async () => {
+  for (const announceFirst of [true, false]) {
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const events = [];
+    let notify;
+    const h = harness({
+      config: {
+        remote: true, identity: { resolve: () => ({ id: "s", name: "fixture" }) },
+        createTransport: () => ({}), createCredentials: () => ({}),
+        transport: {
+          async init(ctx) { notify = ctx.onRegistered; },
+          async register(self) {
+            if (announceFirst) notify(self);
+            started.resolve();
+            await finish.promise;
+            if (!announceFirst) notify(self);
+            throw Object.assign(new Error("post-commit disconnect"), { code: "ECONNRESET" });
+          },
+          async deregister() { events.push("offline"); },
+          async stop() { events.push("stop"); },
+        },
+      },
+      deps: { startRelaySession },
+    });
+    const runtime = createExtensionRuntime(h.deps);
+    const boot = runtime.start();
+    await started.promise;
+    const stopping = runtime.shutdown();
+    await new Promise(resolve => setImmediate(resolve));
+    finish.resolve();
+    await Promise.all([stopping, boot]);
+    assert.equal(events[0], "offline");
+    assert.equal(events.filter(e => e === "offline").length, 1);
+    assert.ok(events.includes("stop"));
+    assert.deepEqual(h.names, []);
+  }
+});
+
 test("an unconfirmed deregistration cannot race a replacement registration", async () => {
   for (const stall of [false, true]) {
     let attempts = 0;

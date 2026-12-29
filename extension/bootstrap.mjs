@@ -77,6 +77,7 @@ export async function startRelaySession({
   onRegistered,
   identityProposal,
   onIdentityResolved,
+  registration,
   isStopped = () => false,
   deregisterTimeoutMs = 5_000,
 }) {
@@ -93,11 +94,12 @@ export async function startRelaySession({
   abortIfStopped();
   let notifiedInitial = false;
   const notifyRegistered = (identity) => {
-    if (isStopped()) return;
     if (!identity || typeof identity.name !== "string" || !identity.name) return;
     if (identity.id !== self.id) return;
-    if (self.name !== identity.name) self.name = identity.name;
     notifiedInitial = true;
+    registration?.commit(self);
+    if (isStopped()) return;
+    if (self.name !== identity.name) self.name = identity.name;
     try {
       onRegistered?.(self);
     } catch (err) {
@@ -118,8 +120,14 @@ export async function startRelaySession({
       self, credentials: config.credentials, onRegistered: notifyRegistered,
     });
     abortIfStopped();
-    await config.transport.register(self);
-    registered = true;
+    registration?.begin();
+    try {
+      await config.transport.register(self);
+      registered = true;
+      registration?.commit(self);
+    } finally {
+      registration?.settle();
+    }
     abortIfStopped();
     if (!notifiedInitial) notifyRegistered(self);
 
@@ -136,8 +144,9 @@ export async function startRelaySession({
     });
     relay.start();
   } catch (err) {
-    const offline = !(registered || notifiedInitial) ||
-      await cleanupWithin(() => config.transport.deregister(self), deregisterTimeoutMs);
+    const offline = !(registered || notifiedInitial) || await (registration
+      ? registration.retire(self)
+      : cleanupWithin(() => config.transport.deregister(self), deregisterTimeoutMs));
     const stopped = await cleanupWithin(() => relay ? relay.stop() : config.transport.stop(), deregisterTimeoutMs);
     if (config.createTransport && (!offline || !stopped)) {
       throw new AggregateError([err], "Startup cleanup was incomplete. Reload extensions before retrying.");
