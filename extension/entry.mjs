@@ -31,11 +31,20 @@ const networkFailures = new Set([
 
 function recoveryReason(error) {
   if (error?.retryOnDemand === false || (error?.retryable === false && error.retryOnDemand !== true)) return null;
+  if (error?.retryOnDemand === true || error?.authorizationDeferred === true) {
+    switch (error.recoveryKind) {
+      case "network": return "Network connection failed.";
+      case "connection-timeout": return "Connection timed out.";
+      case "query-timeout": return "A startup query timed out.";
+      case "service-busy": return "The remote service is busy.";
+      case "authorization-wait": return "Timed out waiting for another authorization.";
+      case "authorization-timeout": return "Authorization timed out.";
+    }
+  }
   if (error?.authorizationDeferred === true) return "Waiting for authorization availability.";
   if (error?.code === "ENOTFOUND" || error?.code === "EAI_AGAIN") return "Host name lookup failed.";
   if (networkFailures.has(error?.code)) return "Network connection failed.";
-  if (error?.retryOnDemand !== true) return null;
-  return error.authorizationTimedOut === true ? "Authorization timed out." : "Remote connection failed.";
+  return error?.retryOnDemand === true ? "Remote connection failed." : null;
 }
 
 function createStartupRecovery() {
@@ -556,17 +565,16 @@ export function createExtensionRuntime({
       // silently, or the process exited first. With it, a log that stops here says
       // exactly which.
       relayLog(`connecting via ${config.remote ? "remote" : "local"} transport…`);
-      if (config.remote && config.identity) {
-        identityProposal ??= await config.identity.resolve(session);
-        if (stopRequested) return;
-        // Registration may mutate the alias. Keep the original proposal for retries.
-        config = { ...config, identity: { resolve: () => structuredClone(identityProposal) } };
-      }
-      startingTransport = true;
+      startingTransport = !config.identity;
       const started = await startRelaySession({
         session,
         config,
         log: relayLog,
+        identityProposal,
+        onIdentityResolved: config.remote ? proposal => {
+          identityProposal = proposal;
+          startingTransport = true;
+        } : undefined,
         onRegistered: (identity) => {
           if (!retired && relay) publishRegisteredName(identity);
         },

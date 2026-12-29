@@ -196,29 +196,34 @@ export function createSqlitePollTransport({
     },
 
     async send(message) {
-      // Resolve recipient: exact id first, else most-recently-active by name.
-      const byId = db.prepare("SELECT id FROM agents WHERE id = ?").get(message.to);
-      const recipient =
-        byId ||
-        db
-          .prepare("SELECT id FROM agents WHERE name = ? ORDER BY last_heartbeat DESC LIMIT 1")
-          .get(message.to);
-      if (!recipient) {
-        return { accepted: false, error: `no such agent: ${message.to}` };
+      try {
+        // Resolve recipient: exact id first, else most-recently-active by name.
+        const byId = db.prepare("SELECT id FROM agents WHERE id = ?").get(message.to);
+        const recipient =
+          byId ||
+          db
+            .prepare("SELECT id FROM agents WHERE name = ? ORDER BY last_heartbeat DESC LIMIT 1")
+            .get(message.to);
+        if (!recipient) {
+          return { accepted: false, error: `no such agent: ${message.to}` };
+        }
+        db.prepare(
+          `INSERT INTO messages (id, from_name, to_target, recipient_id, body, ts, in_reply_to, meta)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          message.id,
+          message.from,
+          message.to,
+          recipient.id,
+          message.body,
+          message.ts,
+          message.inReplyTo ?? null,
+          JSON.stringify(message.meta ?? {}),
+        );
+      } catch (error) {
+        // Local synchronous operations have no remote acknowledgement to lose.
+        return { accepted: false, error: error.message };
       }
-      db.prepare(
-        `INSERT INTO messages (id, from_name, to_target, recipient_id, body, ts, in_reply_to, meta)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        message.id,
-        message.from,
-        message.to,
-        recipient.id,
-        message.body,
-        message.ts,
-        message.inReplyTo ?? null,
-        JSON.stringify(message.meta ?? {}),
-      );
       return { accepted: true, id: message.id };
     },
 

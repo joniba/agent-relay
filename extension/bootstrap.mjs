@@ -57,6 +57,8 @@ export const ACTIVATE_TIMEOUT_MS = 15_000;
  * @param {import('./seams/log.mjs').Logger} [deps.log]  Diagnostic logger (tee'd to the sink).
  * @param {(self: import('./seams/identity.mjs').AgentIdentity) => void} [deps.onRegistered]
  *   Optional notification after registration, including transport-owned reconnects.
+ * @param {import('./seams/identity.mjs').AgentIdentity} [deps.identityProposal]
+ * @param {(proposal: import('./seams/identity.mjs').AgentIdentity) => void} [deps.onIdentityResolved]
  * @param {() => boolean} [deps.isStopped]
  *   Optional cancellation check polled across awaited startup stages so teardown
  *   during bootstrap cannot proceed into transport initialization or receiving.
@@ -71,6 +73,8 @@ export async function startRelaySession({
   config,
   log,
   onRegistered,
+  identityProposal,
+  onIdentityResolved,
   isStopped = () => false,
   deregisterTimeoutMs = 5_000,
 }) {
@@ -79,8 +83,9 @@ export async function startRelaySession({
   };
 
   abortIfStopped();
-  const self = await config.identity.resolve(session);
+  const self = identityProposal ? copyProposal(identityProposal) : await config.identity.resolve(session);
   abortIfStopped();
+  onIdentityResolved?.(identityProposal ?? copyProposal(self));
   let notifiedInitial = false;
   const notifyRegistered = (identity) => {
     if (isStopped()) return;
@@ -138,6 +143,17 @@ export async function startRelaySession({
   }
 
   return { relay, self, transport: config.transport };
+}
+
+// Snapshot the identity contract before registration mutates the alias. Plugin
+// instances can expose getters and non-serializable implementation details.
+function copyProposal(identity) {
+  const { id, name, candidates, attributes } = identity;
+  return {
+    id, name,
+    ...(candidates ? { candidates: [...candidates] } : {}),
+    ...(attributes ? { attributes: { ...attributes } } : {}),
+  };
 }
 
 /**

@@ -739,6 +739,11 @@ test("explicit use after a DNS failure rebuilds one connection without rejoining
   let firstRegistration;
   let identities = 0;
   let publishers = 0;
+  class PluginIdentity {
+    get id() { return "s"; }
+    name = "fixture";
+    privateHelper = () => {};
+  }
   let activations = 0;
   let attempts = 0;
   let sends = 0;
@@ -755,7 +760,10 @@ test("explicit use after a DNS failure rebuilds one connection without rejoining
       }
       await release.promise;
     },
-    async register(self) { self.name = "recovered"; },
+    async register(self) {
+      assert.equal(self.id, "s");
+      self.name = "recovered";
+    },
     async deregister() {},
     async listAgents() { return [{ id: "peer", name: "peer" }]; },
     async send() { sends++; throw Object.assign(new Error("delivery uncertain"), { code: "ECONNRESET" }); },
@@ -766,7 +774,7 @@ test("explicit use after a DNS failure rebuilds one connection without rejoining
     config: {
       remote: true, identity: { resolve: async () => {
         identities++;
-        return { id: "s", name: "fixture" };
+        return new PluginIdentity();
       } },
       credentials: createCredentials(), transport: createTransport(), createTransport, createCredentials,
       plugins: [{ name: "test", tools: [aTool("extra")], activate: () => { activations++; } }],
@@ -814,7 +822,7 @@ test("a stopped helper can retry on demand but a subsequent sign-in failure stay
     config: { remote: true, createTransport: () => ({}), createCredentials: () => ({}) },
     deps: { startRelaySession: async () => {
       if (++attempts === 1) throw Object.assign(new Error("deadline"), {
-        retryable: false, retryOnDemand: true, authorizationTimedOut: true,
+        retryable: false, retryOnDemand: true, recoveryKind: "authorization-timeout",
       });
       throw Object.assign(new Error("run the repair command"), { retryable: false });
     } },
