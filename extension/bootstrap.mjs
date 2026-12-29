@@ -24,7 +24,7 @@
 
 import { createRelay } from "./core/relay.mjs";
 import { createCopilotSink } from "./sinks/copilot.mjs";
-import { awaitWithTimeout } from "./await-with-timeout.mjs";
+import { cleanupWithin } from "./await-with-timeout.mjs";
 
 /**
  * Ceiling on a single plugin's `activate`. Generous — the transport is already
@@ -136,19 +136,10 @@ export async function startRelaySession({
     });
     relay.start();
   } catch (err) {
-    if (registered) {
-      await awaitWithTimeout(
-        Promise.resolve().then(() => config.transport.deregister?.(self)),
-        deregisterTimeoutMs,
-      ).catch(() => {});
-    }
-    // Release the (possibly half-opened) transport so it can't leak, then propagate.
-    try {
-      await (relay ? relay.stop() : config.transport.stop());
-    } catch {
-      if (config.createTransport) {
-        throw new Error("Startup cleanup was incomplete. Reload extensions before retrying.", { cause: err });
-      }
+    const offline = !registered || await cleanupWithin(() => config.transport.deregister(self), deregisterTimeoutMs);
+    const stopped = await cleanupWithin(() => relay ? relay.stop() : config.transport.stop(), deregisterTimeoutMs);
+    if (config.createTransport && (!offline || !stopped)) {
+      throw new AggregateError([err], "Startup cleanup was incomplete. Reload extensions before retrying.");
     }
     throw err;
   }

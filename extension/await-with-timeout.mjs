@@ -16,6 +16,7 @@ export async function awaitWithTimeout(promise, timeoutMs) {
     await p;
     return;
   }
+
   const ms = Number.isFinite(timeoutMs) ? timeoutMs : 0;
   let timer;
   try {
@@ -29,4 +30,17 @@ export async function awaitWithTimeout(promise, timeoutMs) {
     clearTimeout(timer);
     p.catch(() => {});
   }
+}
+
+/** A timed-out cleanup can still complete later. It is not safe to replace its resources. */
+export async function cleanupWithin(action, timeoutMs) {
+  let completed = false;
+  try {
+    await awaitWithTimeout(Promise.resolve().then(action).then(result => {
+      completed = result !== false;
+    }), timeoutMs);
+  } catch {
+    return false;
+  }
+  return completed;
 }

@@ -938,6 +938,52 @@ test("a failed stop or credential cleanup prevents replacing the previous connec
   }
 });
 
+test("an unconfirmed deregistration cannot race a replacement registration", async () => {
+  for (const stall of [false, true]) {
+    let attempts = 0;
+    const h = harness({
+      config: {
+        remote: true, identity: { resolve: () => ({ id: "s", name: "fixture" }) },
+        createTransport: () => { attempts++; return {}; }, createCredentials: () => ({}),
+        transport: {
+          async init() {}, async register() {}, async stop() {},
+          startReceiving() { throw Object.assign(new Error("lost"), { code: "ECONNRESET" }); },
+          async deregister() {
+            if (stall) await new Promise(() => {});
+            throw new Error("unknown deregistration result");
+          },
+        },
+      },
+      deps: { startRelaySession, deregisterTimeoutMs: 10 },
+    });
+    const runtime = createExtensionRuntime(h.deps);
+    await runtime.start();
+    const result = await h.joined[0].tools[1].handler({});
+    assert.match(result.textResultForLlm, /cleanup was incomplete.*lost/i);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 0);
+    await runtime.shutdown();
+  }
+});
+
+test("terminal repair guidance survives an unconfirmed transport stop", async () => {
+  const h = harness({
+    config: {
+      remote: true, identity: { resolve: () => ({ id: "s", name: "fixture" }) },
+      createTransport: () => ({}), createCredentials: () => ({}),
+      transport: {
+        async init() { throw Object.assign(new Error("repair the profile"), { retryable: false }); },
+        async stop() { return false; },
+      },
+    },
+    deps: { startRelaySession },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  assert.match((await h.joined[0].tools[1].handler({})).textResultForLlm, /incomplete.*repair the profile/);
+  await runtime.shutdown();
+});
+
 test("unreadable plugin failures during deferred recovery retire the attempt", async () => {
   let stops = 0;
   let calls = 0;

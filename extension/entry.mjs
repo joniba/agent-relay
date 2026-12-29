@@ -22,7 +22,7 @@
 // the same fail-loud-but-visible contract the entry had before the reorder.
 
 import { formatRoster } from "./roster.mjs";
-import { awaitWithTimeout } from "./await-with-timeout.mjs";
+import { cleanupWithin } from "./await-with-timeout.mjs";
 import { join } from "node:path";
 
 const networkFailures = new Set([
@@ -361,38 +361,18 @@ export function createExtensionRuntime({
   async function runTeardown(keepPublisher) {
     let retired = true;
     if (!keepPublisher || stopRequested) clearRegisteredName();
-    try {
-      if (transport && self && !deregisteredSelf) {
-        deregisteredSelf = true;
-        await awaitWithTimeout(
-          Promise.resolve().then(() => transport.deregister(self)),
-          deregisterTimeoutMs,
-        );
-      }
-    } catch {
-      retired = false;
+    if (transport && self && !deregisteredSelf) {
+      deregisteredSelf = true;
+      retired = await cleanupWithin(() => transport.deregister(self), deregisterTimeoutMs);
     }
-    try {
-      const target = relay ?? transport;
-      if (target && target !== stoppedTarget) {
-        stoppedTarget = target;
-        await target.stop?.();
-      }
-    } catch {
-      retired = false;
+    const target = relay ?? transport;
+    if (target && target !== stoppedTarget) {
+      stoppedTarget = target;
+      if (!await cleanupWithin(() => target.stop?.(), deregisterTimeoutMs)) retired = false;
     }
-    try {
-      if (credentials && !closedCredentials) {
-        closedCredentials = true;
-        let completed = false;
-        await awaitWithTimeout(
-          Promise.resolve().then(() => credentials.close?.()).then(() => { completed = true; }),
-          deregisterTimeoutMs,
-        );
-        if (!completed) retired = false;
-      }
-    } catch {
-      retired = false;
+    if (credentials && !closedCredentials) {
+      closedCredentials = true;
+      if (!await cleanupWithin(() => credentials.close?.(), deregisterTimeoutMs)) retired = false;
     }
     return retired;
   }
@@ -639,7 +619,7 @@ export function createExtensionRuntime({
           delay = err.retryAfterMs;
           reason = transient;
         } else if (transient) {
-          bootError += " Reload extensions after connectivity returns.";
+          bootError = `${transient} Reload extensions once the condition clears.`;
         }
       } catch {
         bootError = "The provider returned an unreadable startup error. Reload extensions.";

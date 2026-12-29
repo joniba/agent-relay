@@ -71,7 +71,9 @@ export function createRelay({ sink, self, transport, interceptors = [] }) {
     try {
       result = await transport.send(gated);
     } catch (error) {
-      if (error?.deliveryUncertain === false) throw error;
+      let definitelyUnsent = false;
+      try { definitelyUnsent = error?.deliveryUncertain === false; } catch { /* unknown outcome */ }
+      if (definitelyUnsent) throw error;
       return { ok: false, deliveryUncertain: true, error: "Delivery is uncertain. Check with the recipient before resending." };
     }
     const ms = Math.round(performance.now() - startedAt);
@@ -216,7 +218,7 @@ export function createRelay({ sink, self, transport, interceptors = [] }) {
 
   /** Stop receiving and release transport resources. */
   async function stop() {
-    await transport.stop();
+    return transport.stop();
   }
 
   return { sendMessage, listAgents, setAttributes, start, stop };
