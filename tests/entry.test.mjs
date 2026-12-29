@@ -774,7 +774,7 @@ test("explicit use after a DNS failure rebuilds one connection without rejoining
     config: {
       remote: true, identity: { resolve: async () => {
         identities++;
-        return new PluginIdentity();
+        return Object.freeze(new PluginIdentity());
       } },
       credentials: createCredentials(), transport: createTransport(), createTransport, createCredentials,
       plugins: [{ name: "test", tools: [aTool("extra")], activate: () => { activations++; } }],
@@ -814,6 +814,29 @@ test("explicit use after a DNS failure rebuilds one connection without rejoining
   assert.equal(attempts, 2);
   await runtime.shutdown();
   assert.deepEqual(closed, [1, 2]);
+});
+
+test("the first remote registration can resolve a collision on a frozen identity", async () => {
+  const proposal = Object.freeze({ id: "s", name: "first", candidates: Object.freeze(["first", "second"]) });
+  const h = harness({
+    config: {
+      remote: true, identity: { resolve: () => proposal },
+      transport: {
+        async init() {},
+        async register(self) { self.name = self.candidates[1]; },
+        startReceiving() {},
+        async deregister() {},
+        async stop() {},
+      },
+    },
+    deps: { startRelaySession },
+  });
+  const runtime = createExtensionRuntime(h.deps);
+  await runtime.start();
+  assert.equal(runtime.state().ready, true);
+  assert.deepEqual(h.names, ["second"]);
+  assert.equal(proposal.name, "first");
+  await runtime.shutdown();
 });
 
 test("a stopped helper can retry on demand but a subsequent sign-in failure stays actionable", async () => {

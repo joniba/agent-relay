@@ -427,6 +427,9 @@ async activate({ relay, self }) {
   Plugin discovery and session join are not repeated. A provider can set `retryOnDemand`
   on its error to explicitly allow or forbid a later user-triggered attempt independently
   of immediate retry policy. A positive `retryAfterMs` delays eligibility without a timer.
+  The optional `recoveryKind` is a diagnostic category, not permission to retry:
+  `network`, `connection-timeout`, `query-timeout`, `service-busy`, `authorization-wait`
+  or `authorization-timeout`. Unknown categories keep the generic guidance.
 - **Fail-loud + all-or-nothing, over what it recognises.** Anything the loader catches while importing
   or validating a plugin — a failed import, a missing factory, an invalid registration, a malformed
   tool, a name collision — **stops plugin loading with an error naming the plugin**. The extension then

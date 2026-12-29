@@ -222,7 +222,7 @@ export function createSqlitePollTransport({
         );
       } catch (error) {
         // Local synchronous operations have no remote acknowledgement to lose.
-        return { accepted: false, error: error.message };
+        return { accepted: false, error: error?.message || "Local message submission failed" };
       }
       return { accepted: true, id: message.id };
     },

@@ -72,6 +72,9 @@ test("a local serialization failure is a definite send rejection", async () => {
     const result = await transport.send({ to: self.id, meta: { bad: 1n } });
     assert.equal(result.accepted, false);
     assert.match(result.error, /BigInt/);
+    const unusual = await transport.send({ to: self.id, meta: { toJSON() { throw null; } } });
+    assert.equal(unusual.accepted, false);
+    assert.ok(unusual.error);
   } finally { await transport.stop(); }
 });
 

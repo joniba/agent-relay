@@ -83,8 +83,9 @@ export async function startRelaySession({
   };
 
   abortIfStopped();
-  const self = identityProposal ? copyProposal(identityProposal) : await config.identity.resolve(session);
+  const proposal = identityProposal ?? await config.identity.resolve(session);
   abortIfStopped();
+  const self = onIdentityResolved || identityProposal ? copyProposal(proposal) : proposal;
   onIdentityResolved?.(identityProposal ?? copyProposal(self));
   let notifiedInitial = false;
   const notifyRegistered = (identity) => {
