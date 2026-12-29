@@ -24,7 +24,7 @@
 
 import { createRelay } from "./core/relay.mjs";
 import { createCopilotSink } from "./sinks/copilot.mjs";
-import { awaitWithTimeout } from "./await-with-timeout.mjs";
+import { cleanupWithin } from "./await-with-timeout.mjs";
 
 /**
  * Ceiling on a single plugin's `activate`. Generous — the transport is already
@@ -57,6 +57,10 @@ export const ACTIVATE_TIMEOUT_MS = 15_000;
  * @param {import('./seams/log.mjs').Logger} [deps.log]  Diagnostic logger (tee'd to the sink).
  * @param {(self: import('./seams/identity.mjs').AgentIdentity) => void} [deps.onRegistered]
  *   Optional notification after registration, including transport-owned reconnects.
+ * @param {import('./seams/identity.mjs').AgentIdentity} [deps.identityProposal]
+ * @param {(proposal: import('./seams/identity.mjs').AgentIdentity) => void} [deps.onIdentityResolved]
+ *   Synchronous handoff of the reusable proposal, not a best-effort notification.
+ *   If provided, it must succeed before any transport operation is attempted.
  * @param {() => boolean} [deps.isStopped]
  *   Optional cancellation check polled across awaited startup stages so teardown
  *   during bootstrap cannot proceed into transport initialization or receiving.
@@ -71,6 +75,9 @@ export async function startRelaySession({
   config,
   log,
   onRegistered,
+  identityProposal,
+  onIdentityResolved,
+  registration,
   isStopped = () => false,
   deregisterTimeoutMs = 5_000,
 }) {
@@ -79,15 +86,20 @@ export async function startRelaySession({
   };
 
   abortIfStopped();
-  const self = await config.identity.resolve(session);
+  const proposal = identityProposal ?? await config.identity.resolve(session);
+  abortIfStopped();
+  const self = config.remote || identityProposal || onIdentityResolved || Object.isFrozen(proposal)
+    ? copyProposal(proposal) : proposal;
+  onIdentityResolved?.(identityProposal ?? copyProposal(self));
   abortIfStopped();
   let notifiedInitial = false;
   const notifyRegistered = (identity) => {
-    if (isStopped()) return;
     if (!identity || typeof identity.name !== "string" || !identity.name) return;
     if (identity.id !== self.id) return;
-    if (self.name !== identity.name) self.name = identity.name;
     notifiedInitial = true;
+    registration?.commit(self);
+    if (isStopped()) return;
+    if (self.name !== identity.name) self.name = identity.name;
     try {
       onRegistered?.(self);
     } catch (err) {
@@ -108,8 +120,14 @@ export async function startRelaySession({
       self, credentials: config.credentials, onRegistered: notifyRegistered,
     });
     abortIfStopped();
-    await config.transport.register(self);
-    registered = true;
+    registration?.begin();
+    try {
+      await config.transport.register(self);
+      registered = true;
+      registration?.commit(self);
+    } finally {
+      registration?.settle();
+    }
     abortIfStopped();
     if (!notifiedInitial) notifyRegistered(self);
 
@@ -126,18 +144,28 @@ export async function startRelaySession({
     });
     relay.start();
   } catch (err) {
-    if (registered) {
-      await awaitWithTimeout(
-        Promise.resolve().then(() => config.transport.deregister?.(self)),
-        deregisterTimeoutMs,
-      ).catch(() => {});
+    const offline = !(registered || notifiedInitial) || await (registration
+      ? registration.retire(self)
+      : cleanupWithin(() => config.transport.deregister(self), deregisterTimeoutMs));
+    const stopped = await cleanupWithin(() => relay ? relay.stop() : config.transport.stop(), deregisterTimeoutMs);
+    if (config.createTransport && (!offline || !stopped)) {
+      throw new AggregateError([err], "Startup cleanup was incomplete. Reload extensions before retrying.");
     }
-    // Release the (possibly half-opened) transport so it can't leak, then propagate.
-    await Promise.resolve().then(() => (relay ? relay.stop() : config.transport.stop())).catch(() => {});
     throw err;
   }
 
   return { relay, self, transport: config.transport };
+}
+
+// Snapshot the identity contract before registration mutates the alias. Plugin
+// instances can expose getters and non-serializable implementation details.
+function copyProposal(identity) {
+  const { id, name, candidates, attributes } = identity;
+  return {
+    id, name,
+    ...(candidates ? { candidates: [...candidates] } : {}),
+    ...(attributes ? { attributes: { ...attributes } } : {}),
+  };
 }
 
 /**

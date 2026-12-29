@@ -179,11 +179,15 @@ test("transport, credentials, and identity are single-instance, last-loaded wins
   assert.equal((await reg.identity.resolve()).name, "i2");
 });
 
-test("a credentials factory is invoked once and its provider (not the factory) is stored", async () => {
+test("initial credentials are created once; recovery uses the selected factory and validates its result", async () => {
   let calls = 0;
   const provider = { async get() { return "tok"; } };
   const importer = fakeImporter({
-    "c.mjs": mod(() => ({ credentials: () => { calls += 1; return provider; } })),
+    "c.mjs": mod(() => ({ credentials: (options) => {
+      calls++;
+      if (!options?.recovery) return provider;
+      return calls === 2 ? { async get() { return "new"; } } : {};
+    } })),
   });
   const reg = await loadPlugins(
     { env: { AGENT_RELAY_PLUGINS: "/p/c.mjs" }, dataDir: null },
@@ -192,6 +196,28 @@ test("a credentials factory is invoked once and its provider (not the factory) i
   assert.equal(calls, 1);
   assert.equal(reg.credentials, provider);
   assert.equal(await reg.credentials.get(), "tok");
+  assert.equal(await reg.createCredentials({ recovery: true }).get(), "new");
+  assert.throws(() => reg.createCredentials({ recovery: true }), /credentials provider has no get/);
+});
+
+test("only the selected transport and credential pair can opt into bounded recovery", async () => {
+  const credentials = () => ({ get: async () => null });
+  const transport = { create: () => ({}), supportsExplicitRecovery: true };
+  const importer = fakeImporter({
+    "old.mjs": mod(() => ({ transport: { create: transport.create }, credentials })),
+    "new.mjs": mod(() => ({ transport, credentials })),
+    "auth.mjs": mod(() => ({ credentials })),
+    "transport.mjs": mod(() => ({ transport })),
+    "tool.mjs": mod(() => ({ briefing: "info" })),
+  });
+  for (const [plugins, expected] of [
+    ["old", false], ["new", true], ["new,old", false], ["new,auth", false],
+    ["auth,transport", false], ["transport", true], ["old,new,tool", true],
+  ]) {
+    const entries = plugins.split(",").map(name => `/p/${name}.mjs`).join(",");
+    const registry = await loadPlugins({ env: { AGENT_RELAY_PLUGINS: entries } }, { importer, ...noScan });
+    assert.equal(registry.supportsExplicitRecovery, expected, plugins);
+  }
 });
 
 test("nothing configured -> empty registry", async () => {

@@ -289,6 +289,66 @@ test("frozen fixed-alias identity succeeds without throwing on unchanged name", 
   assert.deepEqual(seen, ["fixed-alias"]);
 });
 
+test("a remote transport can choose a new alias without an identity observer", async () => {
+  const proposal = Object.freeze({ id: "test", name: "first", candidates: ["first", "other"] });
+  const transport = fakeTransport();
+  transport.register = async self => { self.name = self.candidates[1]; };
+  const started = await startRelaySession({
+    session: fakeSession(),
+    config: { ...configFor(transport), remote: true, identity: { resolve: () => proposal } },
+  });
+  assert.equal(started.self.name, "other");
+  assert.equal(proposal.name, "first");
+  await started.relay.stop();
+});
+
+test("failed or cancelled proposal capture prevents transport initialization", async () => {
+  for (const cancel of [false, true]) {
+    const transport = fakeTransport();
+    let stopped = false;
+    await assert.rejects(startRelaySession({
+      session: fakeSession(), config: configFor(transport), isStopped: () => stopped,
+      onIdentityResolved() {
+        if (!cancel) throw new Error("proposal capture failed");
+        stopped = true;
+      },
+    }), cancel ? /stopped during startup/ : /proposal capture failed/);
+    assert.equal(transport.calls.init, 0);
+    assert.equal(transport.calls.register, 0);
+  }
+});
+
+test("frozen proposals and captured mutable proposals independently isolate alias changes", async () => {
+  for (const frozen of [false, true]) {
+    const transport = fakeTransport();
+    const proposal = { id: "test", name: "first", candidates: ["first", "other"] };
+    if (frozen) Object.freeze(proposal);
+    transport.register = async self => { self.name = "other"; };
+    let captured;
+    const started = await startRelaySession({
+      session: fakeSession(), config: { ...configFor(transport), identity: { resolve: () => proposal } },
+      onIdentityResolved: frozen ? undefined : value => { captured = value; },
+    });
+    assert.equal(proposal.name, "first");
+    if (!frozen) assert.equal(captured.name, "first");
+    assert.equal(started.self.name, "other");
+    await started.relay.stop();
+  }
+});
+
+test("notification of a committed registration requires deregistration even if the promise rejects", async () => {
+  const t = fakeTransport();
+  let offline = 0;
+  t.register = async self => {
+    t.calls.ctx.onRegistered(self);
+    throw new Error("post-commit failure");
+  };
+  t.deregister = async () => { offline++; };
+  await assert.rejects(startRelaySession({ session: fakeSession(), config: configFor(t) }), /post-commit failure/);
+  assert.equal(offline, 1);
+  assert.equal(t.calls.stopped, 1);
+});
+
 test("error during startReceiving after register deregisters and stops transport", async () => {
   const t = fakeTransport();
   let deregistered = 0;

@@ -22,8 +22,88 @@
 // the same fail-loud-but-visible contract the entry had before the reorder.
 
 import { formatRoster } from "./roster.mjs";
-import { awaitWithTimeout } from "./await-with-timeout.mjs";
+import { cleanupWithin } from "./await-with-timeout.mjs";
 import { join } from "node:path";
+
+const networkFailures = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "EPIPE",
+]);
+
+function recoveryReason(error) {
+  if (error?.retryOnDemand === false || (error?.retryable === false && error.retryOnDemand !== true)) return null;
+  if (error?.retryOnDemand === true || error?.authorizationDeferred === true) {
+    switch (error.recoveryKind) {
+      case "network": return "Network connection failed.";
+      case "connection-timeout": return "Connection timed out.";
+      case "query-timeout": return "A startup query timed out.";
+      case "service-busy": return "The remote service is busy.";
+      case "authorization-wait": return "Timed out waiting for another authorization.";
+      case "authorization-timeout": return "Authorization timed out.";
+    }
+  }
+  if (error?.authorizationDeferred === true) return "Waiting for authorization availability.";
+  if (error?.code === "ETIMEDOUT") return "Connection timed out.";
+  if (error?.code === "ENOTFOUND" || error?.code === "EAI_AGAIN") return "Host name lookup failed.";
+  if (networkFailures.has(error?.code)) return "Network connection failed.";
+  return error?.retryOnDemand === true ? "Remote connection failed." : null;
+}
+
+function createStartupRecovery(onFailure) {
+  let pending = null;
+  let running = null;
+  let dispatch = null;
+  return {
+    arm(reason, delay, start) {
+      pending = { reason, after: performance.now() + (Number.isFinite(delay) ? Math.max(0, delay) : 0), start };
+    },
+    request() {
+      if (running) return `${running} Relay is reconnecting. Wait for the connection confirmation.`;
+      if (!pending) return null;
+      const { reason, after, start } = pending;
+      const remaining = after - performance.now();
+      if (remaining > 0) return `${reason} Retry in ${Math.ceil(remaining / 1000)} seconds.`;
+      // Reserve before yielding; the calling tool returns before any factory runs.
+      pending = null;
+      running = reason;
+      dispatch = setImmediate(async () => {
+        dispatch = null;
+        try { await start(); }
+        catch { pending = null; await onFailure(); }
+        finally { running = null; }
+      });
+      return `${reason} Relay is reconnecting. Wait for the connection confirmation.`;
+    },
+    cancel() {
+      if (dispatch) clearImmediate(dispatch);
+      dispatch = null;
+      pending = null;
+      running = null;
+    },
+  };
+}
+
+// Bootstrap and shutdown can observe the same commit before startRelaySession
+// returns. Give that registration a single, bounded offline transition.
+function registrationGuard(transport, timeoutMs) {
+  let pending;
+  let committed;
+  let offline;
+  return {
+    begin() { pending = Promise.withResolvers(); },
+    commit(identity) {
+      committed = identity;
+      pending?.resolve();
+    },
+    settle() { pending?.resolve(); },
+    async retire(identity) {
+      if (pending && !committed && !await cleanupWithin(() => pending.promise, timeoutMs)) return false;
+      const target = committed ?? identity;
+      if (!target) return true;
+      offline ??= cleanupWithin(() => transport.deregister(target), timeoutMs);
+      return offline;
+    },
+  };
+}
 
 /**
  * Narrow the relay to what a plugin legitimately needs. A plugin gets to send and to
@@ -45,8 +125,7 @@ function pluginRelayFacade(relay) {
  * Two distinct conditions have to be told apart, and both were previously reported
  * with the plugin's own transient "not ready" message:
  *
- * - the relay is not usable at all — still booting, or boot *failed*, in which case
- *   retrying can never help and the caller needs the real reason; and
+ * - the relay is not usable at all — still booting, reconnecting, or failed; and
  * - this particular plugin failed to activate while the session is otherwise healthy.
  *
  * @param {Array<{ tools: Array<object> }>} plugins
@@ -114,10 +193,18 @@ export function createExtensionRuntime({
   let credentials = null;
   let session = null;
   let ready = false; // true only after a fully successful bootstrap (relay started)
-  let bootError = null; // set if plugin loading or bootstrap failed (terminal, not transient)
+  let bootError = null;
+  let booting = true;
+  const recovery = createStartupRecovery(async () => {
+    ready = false;
+    bootError = "Recovery failed unexpectedly. Reload extensions before retrying.";
+    try { await teardown(); } catch { /* recovery is disabled even if teardown fails */ }
+    try { relayLog(`agent-relay: ${bootError}`, { level: "error" }); } catch { /* retained for tool calls */ }
+  });
+  let identityProposal;
   let stopRequested = false;
   let pendingShutdown = null;
-  let deregisteredSelf = false;
+  let registration = null;
   let closedCredentials = false;
   let stoppedTarget = null;
   let loadedPlugins = [];
@@ -155,6 +242,13 @@ export function createExtensionRuntime({
   function notReadyResult() {
     if (stopRequested) {
       return { textResultForLlm: "agent-relay has shut down.", resultType: "failure" };
+    }
+    const status = recovery.request();
+    if (status) {
+      return {
+        textResultForLlm: `agent-relay: ${status} This operation was not run or queued.`,
+        resultType: "failure",
+      };
     }
     if (bootError) {
       return { textResultForLlm: `agent-relay failed to start: ${bootError}`, resultType: "failure" };
@@ -204,7 +298,7 @@ export function createExtensionRuntime({
                   `Any reply will arrive automatically as a new turn — do not poll.`,
                 resultType: "success",
               }
-            : { textResultForLlm: `Could not send message: ${res.error}`, resultType: "failure" };
+            : { textResultForLlm: res.deliveryUncertain ? res.error : `Could not send message: ${res.error}`, resultType: "failure" };
         } catch (err) {
           return {
             textResultForLlm: `Could not send message: ${errorMessage(err)}`,
@@ -287,49 +381,36 @@ export function createExtensionRuntime({
     }
   }
 
-  async function runTeardown() {
-    clearRegisteredName();
-    try {
-      if (transport && self && !deregisteredSelf) {
-        deregisteredSelf = true;
-        await awaitWithTimeout(
-          Promise.resolve().then(() => transport.deregister(self)),
-          deregisterTimeoutMs,
-        );
-      }
-    } catch {
-      /* best-effort */
+  async function runTeardown(keepPublisher) {
+    let retired = true;
+    if (!keepPublisher || stopRequested) clearRegisteredName();
+    if (registration) {
+      retired = await registration.retire(self);
     }
-    try {
-      const target = relay ?? transport;
-      if (target && target !== stoppedTarget) {
-        stoppedTarget = target;
-        await target.stop?.();
-      }
-    } catch {
-      /* best-effort */
+    const target = relay ?? transport;
+    if (target && target !== stoppedTarget) {
+      stoppedTarget = target;
+      // A live transport owns its graceful drain. Only failed startup needs
+      // a bounded retirement decision before considering another generation.
+      const deadline = stopRequested && relay ? null : deregisterTimeoutMs;
+      if (!await cleanupWithin(() => target.stop?.(), deadline)) retired = false;
     }
-    try {
-      if (credentials && !closedCredentials) {
-        closedCredentials = true;
-        await awaitWithTimeout(
-          Promise.resolve().then(() => credentials.close?.()),
-          deregisterTimeoutMs,
-        );
-      }
-    } catch {
-      /* best-effort */
+    if (credentials && !closedCredentials) {
+      closedCredentials = true;
+      if (!await cleanupWithin(() => credentials.close?.(), deregisterTimeoutMs)) retired = false;
     }
+    return retired;
   }
 
-  function teardown() {
-    pendingShutdown = (pendingShutdown ?? Promise.resolve()).then(runTeardown);
+  function teardown(keepPublisher = false) {
+    pendingShutdown = (pendingShutdown ?? Promise.resolve()).then(() => runTeardown(keepPublisher));
     return pendingShutdown;
   }
 
   /** Deregister presence then stop the transport. Coalesced and idempotent. */
   async function shutdown() {
     stopRequested = true;
+    recovery.cancel();
     ready = false;
     return teardown();
   }
@@ -402,9 +483,7 @@ export function createExtensionRuntime({
     const sessionId = String(session.sessionId ?? "");
     const sessionTag = () => `${self?.name ?? ""} ${sessionId.slice(0, 8)}`.trim();
 
-    let booting = true;
     let fileLog = () => {};
-    let relayLogReady = false;
 
     try {
       // A rolling on-disk log in the canonical data dir, so diagnostics survive after the
@@ -428,7 +507,6 @@ export function createExtensionRuntime({
         fileLog,
         isBooting: () => booting,
       });
-      relayLogReady = true;
       if (stopRequested) return;
 
       // One boot line establishes the per-session context every later line is read against:
@@ -441,8 +519,37 @@ export function createExtensionRuntime({
       // are synchronous, so nothing can interleave between them.
       for (const [message, opts] of buffered.splice(0)) relayLog(message, opts);
       logSink = relayLog;
+    } catch (err) {
+      bootError = errorMessage(err);
+      await teardown();
+      if (!stopRequested) {
+        const line = `agent-relay failed to start: ${bootError}`;
+        try { fileLog(line, { level: "error" }); } catch { /* best-effort */ }
+        try { Promise.resolve(session.log?.(line, { level: "error" })).catch(() => {}); } catch { /* best-effort */ }
+      }
+      return;
+    }
+    await connect(config, dataDir, sessionId);
+  }
 
-      if (dataDir && !stopRequested) {
+  async function connect(config, dataDir, sessionId, recovering = false) {
+    if (stopRequested) return;
+    booting = true;
+    let startingTransport = false;
+    let retired = false;
+    try {
+      if (recovering) {
+        bootError = null;
+        transport = config.createTransport({ recovery: true });
+        if (transport === stoppedTarget) throw new Error("transport factory returned a stopped transport");
+        credentials = config.createCredentials({ recovery: true });
+        if (credentials === config.credentials && credentials.close) {
+          throw new Error("credentials factory returned a closed provider");
+        }
+        closedCredentials = false;
+        config = { ...config, transport, credentials };
+      }
+      if (!recovering && dataDir && !stopRequested) {
         try {
           namePublisher = await createRegisteredNamePublisher({
             dir: dataDir,
@@ -474,24 +581,33 @@ export function createExtensionRuntime({
       // silently, or the process exited first. With it, a log that stops here says
       // exactly which.
       relayLog(`connecting via ${config.remote ? "remote" : "local"} transport…`);
-      let registrationNotified = false;
+      startingTransport = !config.identity;
+      registration = registrationGuard(config.transport, deregisterTimeoutMs);
       const started = await startRelaySession({
         session,
         config,
+        registration,
         log: relayLog,
+        identityProposal,
+        onIdentityResolved: config.remote ? proposal => {
+          identityProposal = proposal;
+          startingTransport = true;
+        } : undefined,
         onRegistered: (identity) => {
-          registrationNotified = true;
-          publishRegisteredName(identity);
+          if (!retired && relay) publishRegisteredName(identity);
         },
-        isStopped: () => stopRequested,
+        isStopped: () => stopRequested || retired,
         deregisterTimeoutMs,
       });
+      startingTransport = false;
       relay = started.relay;
       self = started.self;
       transport = started.transport;
+      if (transport !== config.transport) registration = registrationGuard(transport, deregisterTimeoutMs);
       if (stopRequested) return;
-      // Fallback for mocked/legacy startRelaySession wrappers that did not invoke onRegistered.
-      if (!registrationNotified) publishRegisteredName(self);
+      // Publish only after bootstrap succeeds. A failed attempt keeps its empty
+      // runtime-owned snapshot without reclaiming a newer runtime's pointer.
+      publishRegisteredName(self);
       // File-only registration detail (id/name) for the log; the human-facing
       // confirmation is the single terminal line below.
       relayLog(`registered id=${String(self.id ?? "").slice(0, 8)} name=${self.name}`);
@@ -520,19 +636,34 @@ export function createExtensionRuntime({
       // itself ready would have tools dereferencing a null relay.
       ready = true;
     } catch (err) {
-      // Any boot failure (a transport that couldn't come up) marks the relay INACTIVE
-      // for this session - no silent fallback to a different mesh.
+      retired = true;
       ready = false;
-      bootError = errorMessage(err);
-      await teardown();
-      if (!stopRequested) {
-        const failureLine = `agent-relay failed to start: ${bootError}`;
-        if (relayLogReady) {
-          relayLog(failureLine, { level: "error" });
-        } else {
-          try { fileLog(failureLine, { level: "error" }); } catch { /* best-effort */ }
-          try { Promise.resolve(session.log?.(failureLine, { level: "error" })).catch(() => {}); } catch { /* best-effort */ }
+      let reason;
+      let delay;
+      try {
+        bootError = errorMessage(err);
+        const transient = startingTransport && config.remote ? recoveryReason(err) : null;
+        if (transient && config.createTransport && config.createCredentials) {
+          delay = err.retryAfterMs;
+          reason = transient;
+        } else if (transient) {
+          const wait = Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0
+            ? ` Wait at least ${Math.ceil(err.retryAfterMs / 1000)} seconds.` : "";
+          bootError = `${transient}${wait} Reload extensions once the condition clears.`;
         }
+      } catch {
+        bootError = "The provider returned an unreadable startup error. Reload extensions.";
+      }
+      const cleaned = await teardown(Boolean(reason));
+      if (reason && !cleaned) {
+        reason = null;
+        clearRegisteredName();
+        bootError += " Cleanup was incomplete. Reload extensions before retrying.";
+      }
+      if (!stopRequested) {
+        if (reason) recovery.arm(reason, delay, () => connect(config, dataDir, sessionId, true));
+        const hint = reason ? " Use list_relay_agents to retry the connection." : "";
+        relayLog(`agent-relay failed to start: ${bootError}${hint}`, { level: "error" });
       }
     } finally {
       // If a teardown was requested while we were booting, honor it now — including

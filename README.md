@@ -80,6 +80,15 @@ copilot --experimental
 On load you'll see a terminal line like `🌐 agent-relay: connected to local transport as [<alias>]`,
 and the `send_message` / `list_relay_agents` tools become available.
 
+If a remote connection fails to start and Relay suggests a retry, use
+`list_relay_agents` once after connectivity returns. The first explicit Relay
+tool call starts one reconnect, not the requested operation. Wait for the
+connection confirmation, then run the operation. Concurrent calls do not start
+more connections. No message is queued or replayed by recovery. A failed send
+on an already connected session can have an uncertain outcome; check delivery
+before resending. Configuration and sign-in failures still require the repair
+in the error message.
+
 ## Identity (who you are in the mesh)
 
 Each session registers under a **name** (how peers address it) and a stable **id**
@@ -412,6 +421,19 @@ async activate({ relay, self }) {
 - **Trusted, not sandboxed.** Loaded modules are **your own code** — only ever the modules you point at
   via the env var / plugin dir. The loader fetches nothing and never loads anything derived from message
   content.
+- **Connection recovery.** A transport opts in with `transport.supportsExplicitRecovery: true`
+  when it can bound a recovery attempt and safely recreate its resources. Its credentials
+  must come from the same registration or the built-in no-credentials default. Replacing
+  either factory disables the old opt-in. Older plugins keep reload-based recovery.
+  After a transient network failure or authorization deferral at
+  startup, the selected `transport.create` and `credentials` factories can be called again
+  with `recovery: true` in their options. Return fresh resources, not stopped instances.
+  Plugin discovery and session join are not repeated. A provider can set `retryOnDemand`
+  on its error to explicitly allow or forbid a later user-triggered attempt independently
+  of immediate retry policy. A positive `retryAfterMs` delays eligibility without a timer.
+  The optional `recoveryKind` is a diagnostic category, not permission to retry:
+  `network`, `connection-timeout`, `query-timeout`, `service-busy`, `authorization-wait`
+  or `authorization-timeout`. Unknown categories keep the generic guidance.
 - **Fail-loud + all-or-nothing, over what it recognises.** Anything the loader catches while importing
   or validating a plugin — a failed import, a missing factory, an invalid registration, a malformed
   tool, a name collision — **stops plugin loading with an error naming the plugin**. The extension then

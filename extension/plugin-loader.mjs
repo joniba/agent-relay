@@ -91,6 +91,8 @@ const SELF_DIR = dirname(fileURLToPath(import.meta.url));
  *   interceptors: import('./seams/interceptor.mjs').Interceptor[],
  *   transport: { id?: string, create: (ctx: any) => import('./seams/transport.mjs').Transport } | null,
  *   credentials: import('./seams/credentials.mjs').CredentialProvider | null,
+ *   createCredentials: ((options?: {recovery: boolean}) => import('./seams/credentials.mjs').CredentialProvider) | null,
+ *   supportsExplicitRecovery: boolean,
  *   identity: import('./seams/identity.mjs').IdentityProvider | null,
  *   plugins: Array<{ name: string, tools: Array<object>, briefing: string|null, activate: Function|null }>,
  * }>}
@@ -110,6 +112,8 @@ export async function loadPlugins(ctx = {}, deps = {}) {
     interceptors: [],
     transport: null,
     credentials: null,
+    createCredentials: null,
+    supportsExplicitRecovery: false,
     identity: null,
     plugins: [],
   };
@@ -314,16 +318,20 @@ function foldRegistration({ name, registration, registry, claimedToolNames }) {
     if (typeof registration.credentials !== "function") {
       throw fail(name, "credentials must be a function returning a CredentialProvider");
     }
-    let provider;
-    try {
-      provider = registration.credentials();
-    } catch (err) {
-      throw fail(name, `credentials factory threw: ${(err && err.message) || err}`);
-    }
-    if (provider == null || typeof provider !== "object" || typeof provider.get !== "function") {
-      throw fail(name, "credentials provider has no get() function");
-    }
-    staged.credentials = provider;
+    const factory = registration.credentials.bind(registration);
+    staged.createCredentials = (options) => {
+      let provider;
+      try {
+        provider = options ? factory(options) : factory();
+      } catch (err) {
+        throw fail(name, `credentials factory threw: ${(err && err.message) || err}`);
+      }
+      if (provider == null || typeof provider !== "object" || typeof provider.get !== "function") {
+        throw fail(name, "credentials provider has no get() function");
+      }
+      return provider;
+    };
+    staged.credentials = staged.createCredentials();
     usable = true;
   }
 
@@ -347,8 +355,17 @@ function foldRegistration({ name, registration, registry, claimedToolNames }) {
   // All validated - commit. (Done last so a later throw leaves the registry untouched.)
   for (const it of staged.interceptors) registry.interceptors.push(it);
   for (const tool of staged.tools) claimedToolNames.set(tool.name, name);
+  // Recovery is a contract of the selected pair. A later override of either
+  // factory must not inherit a previous plugin's opt-in.
+  if (staged.transport !== undefined || staged.credentials !== undefined) {
+    registry.supportsExplicitRecovery = staged.transport?.supportsExplicitRecovery === true &&
+      (staged.credentials !== undefined || registry.credentials === null);
+  }
   if (staged.transport !== undefined) registry.transport = staged.transport;
-  if (staged.credentials !== undefined) registry.credentials = staged.credentials;
+  if (staged.credentials !== undefined) {
+    registry.credentials = staged.credentials;
+    registry.createCredentials = staged.createCredentials;
+  }
   if (staged.identity !== undefined) registry.identity = staged.identity;
   // Ordered per-plugin records keep the attribution the aggregate loses: activation
   // runs in load order, and a failure has to name the plugin it came from.

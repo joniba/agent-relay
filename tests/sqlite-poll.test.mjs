@@ -63,6 +63,25 @@ test("register: collision avoidance — second session walks to its next free ca
   }
 });
 
+test("a local serialization failure is a definite send rejection", async () => {
+  const transport = createSqlitePollTransport({ dbPath: ":memory:" });
+  const self = { id: "a", name: "fixture" };
+  try {
+    await transport.init({ self, credentials });
+    await transport.register(self);
+    const result = await transport.send({ to: self.id, meta: { bad: 1n } });
+    assert.equal(result.accepted, false);
+    assert.match(result.error, /BigInt/);
+    const unusual = await transport.send({ to: self.id, meta: { toJSON() { throw null; } } });
+    assert.equal(unusual.accepted, false);
+    assert.ok(unusual.error);
+    const unsafe = { get message() { throw new Error("getter failed"); } };
+    const rejected = await transport.send({ to: self.id, meta: { toJSON() { throw unsafe; } } });
+    assert.equal(rejected.accepted, false);
+    assert.equal(rejected.error, "Local message submission failed");
+  } finally { await transport.stop(); }
+});
+
 test("register: no candidates → name used as-is (duplicates allowed for explicit names)", async () => {
   const { dbPath, cleanup } = tempDb();
   const t = createSqlitePollTransport({ dbPath });
